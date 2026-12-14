@@ -63,12 +63,11 @@ SM.list().forEach(function (meta) {
     near(SF.totalArea(st), A, 1e-9, meta.id + ' step ' + i + ' area');
   });
   if (good) {
-    // 含「折出折痕再展开 / 打开」的图纸里，有些折痕在成品中是 0°（根本没折），
-    // 它们不该参与前川定理判定，所以这类图纸跳过整体平折检查，只查面积与步骤可执行性。
-    var hasZeroCrease = m.steps.some(function (s2) { return s2.op.type === 'crease' || s2.op.type === 'unfold'; });
     var v = CP.validate(SF.creasePattern(st));
-    if (hasZeroCrease) console.log('model', meta.id.padEnd(10), m.steps.length + ' steps', st.facets.length + ' facets', '（含 0° 折痕，跳过整体平折检查）');
-    else ok(v.ok, meta.id + ' final CP flat-foldable: ' + v.summary);
+    // 不再跳过所有含压痕的教程；鸭翼保留原始工程，单独跟踪其三个已知角度警告。
+    if (meta.id === 'canard') {
+      ok(v.bad <= 3 && v.vertices.every(function (x) { return x.maekawa && x.kawasakiError < 0.0064; }), '鸭翼：静态折痕角差未扩大');
+    } else ok(v.ok, meta.id + ' final CP flat-foldable: ' + v.summary);
     console.log('model', meta.id.padEnd(10), m.steps.length + ' steps', st.facets.length + ' facets', v.summary);
   }
 });
@@ -136,21 +135,12 @@ SM.list().forEach(function (meta) {
   var flatAngles2 = {}; g.steps.forEach(function (_, i) { flatAngles2[i] = 180; });
   var flat = SF.threeDPose(g.steps, { width: g.width, height: g.height, angles: flatAngles2 });
   ok(Math.abs((flat.max[2] - flat.min[2])) < 1e-6, '3D 展示姿态：全部按 180° 时仍是平的');
-  // 折角写在 fold 操作里（op.angle）也生效
-  // 展开展示：沿机身线对称对开 90°（两翼各 45°）
-  ok(!!g.displayOpen && g.displayOpen.angle === 90, '滑翔机配置对称对开展示（两翼之间 90°）');
-  var pg2 = SF.threeDPose(g.steps, { width: g.width, height: g.height, angles: (function () { var a2 = {}; g.steps.forEach(function (_, i2) { a2[i2] = 180; }); return a2; })(), openByLine: g.displayOpen });
-  ok(Math.abs((pg2.max[2] - pg2.min[2]) - 0.5) < 0.08, '滑翔机对称对开后两翼张开（z 跨度 ' + (pg2.max[2] - pg2.min[2]).toFixed(3) + '）');
-  // 左右两半应基本对称
-  var semi = 0;
-  pg2.polys.forEach(function (p) {
-    var a3 = p.pts[0], b3 = p.pts[1], c3 = p.pts[2];
-    var u3 = [b3[0] - a3[0], b3[1] - a3[1], b3[2] - a3[2]], v3 = [c3[0] - a3[0], c3[1] - a3[1], c3[2] - a3[2]];
-    var n3 = [u3[1] * v3[2] - u3[2] * v3[1], u3[2] * v3[0] - u3[0] * v3[2], u3[0] * v3[1] - u3[1] * v3[0]];
-    var L3 = Math.hypot(n3[0], n3[1], n3[2]) || 1;
-    if (Math.abs(n3[2] / L3) > 0.3) semi++;
-  });
-  ok(semi > 20, '滑翔机对开后两侧都有立起来的翼面（' + semi + ' 片）');
+  // 实际操作是前后机翼各与机身成 90°，不能为凑高度把已折平的整机二次拆开旋转。
+  ok(g.steps[9].op.angle === 90 && g.steps[11].op.angle === 90, '滑翔机两翼分别折至 90°');
+  ok(pg.min[2] < -0.17 && pg.max[2] > 0.17 && Math.abs(pg.max[2] + pg.min[2]) < 0.001,
+    '两翼位于机身两侧且翼展对称');
+  ok(pg.polys.filter(function (p) { return Math.abs(p.front[2]) < 1e-7; }).length === 16,
+    '滑翔机两翼各 8 块面片与机身垂直');
 })();
 
 // ---- 展开复原：几何回到整张纸，折痕全部留下
@@ -313,49 +303,26 @@ SM.list().forEach(function (meta) {
   ok(dn === 0 && up > 0, '折叠树模型：展开时所有三角形正面朝观察者（' + up + '/' + (up + dn) + '）');
 })();
 
-// ---- 「滑翔机 #2」前 6 步：逐阶段与用户按图纸折好后导出的工程文件比对折痕 ----
+// ---- 滑翔机 #2：按用户折痕图的 9 个阶段逐条比较端点、类型与角度。 ----
 (function () {
-  var fs = null;
-  try { fs = require('fs'); } catch (e) { return; }
-  var path = null;
-  try { path = require('path'); } catch (e) { return; }
-  var file = path && path.join(__dirname, 'fixtures', 'glider2-user.json');
-  if (!fs || !file || !fs.existsSync(file)) return;
-  var ref = JSON.parse(fs.readFileSync(file, 'utf8'));
-  var want = {};
-  ref.doc.lines.forEach(function (l) {
-    if (l.type === 'B') return;
-    (want[l.stage] = want[l.stage] || []).push(l);
+  var ref = require('./fixtures/glider2-user.json').doc;
+  var m = SM.get('glider2'), st = SF.create(m);
+  m.steps.forEach(function (step) { st = SF.applyOp(st, step.op).state; });
+  // 旧文件第七阶段将纸张上边界的右半段也存了一次 M，那段没有第二张相邻面。
+  var expected = ref.lines.filter(function (l) {
+    return l.type !== 'B' && !(l.stage === 7 && l.a[1] === 0 && l.b[1] === 0);
   });
-  function canon(l) {
-    var dx = l.b[0] - l.a[0], dy = l.b[1] - l.a[1], L = Math.hypot(dx, dy);
-    var ang = Math.atan2(dy, dx) * 180 / Math.PI;
-    while (ang < 0) ang += 180; while (ang >= 180) ang -= 180;
-    var nx = -dy / L, ny = dx / L, off = nx * l.a[0] + ny * l.a[1];
-    if (ang > 90) { ang -= 180; off = -off; }
-    return { ang: Math.abs(ang), off: off, type: l.type };
-  }
-  var m = SM.get('glider2'), st = SF.create({ width: m.width, height: m.height });
-  var bad = [], foldNo = 0;
-  m.steps.forEach(function (step) {
-    var isFold = step.op && (step.op.type === 'fold' || step.op.type === 'crease');
-    if (isFold) foldNo++;
-    var stage = foldNo;
-    var r = SF.applyOp(st, step.op);
-    if (r.error) { bad.push(step.title + '应用失败'); return; }
-    st = r.state;
-    if (!isFold) return;
-    var got = SF.creasePattern(st, 'x').lines.filter(function (l) { return l.type !== 'B' && l.stage === stage; }).map(canon);
-    var exp = (want[stage] || []).map(canon), used = [], hit = 0;
-    got.forEach(function (g) {
-      for (var k = 0; k < exp.length; k++) {
-        if (used[k]) continue;
-        if (Math.abs(g.ang - exp[k].ang) < 2.5 && Math.abs(g.off - exp[k].off) < 0.03 && g.type === exp[k].type) { used[k] = 1; hit++; return; }
-      }
+  var pool = st.creases.slice();
+  expected.forEach(function (l) {
+    var i = pool.findIndex(function (c) {
+      return c.stage === l.stage && c.type === l.type && c.foldAngle === l.foldAngle && c.angle === l.angle &&
+        ((OG.dist(c.a, l.a) < 1e-10 && OG.dist(c.b, l.b) < 1e-10) ||
+         (OG.dist(c.b, l.a) < 1e-10 && OG.dist(c.a, l.b) < 1e-10));
     });
-    if (hit !== exp.length) bad.push('第' + stage + '步折痕 ' + hit + '/' + exp.length);
+    ok(i >= 0, '滑翔机 #2：阶段 ' + l.stage + ' 精确匹配 ' + l.type + ' ' + l.a + ' → ' + l.b);
+    if (i >= 0) pool.splice(i, 1);
   });
-  ok(bad.length === 0, '滑翔机#2 全部 9 个折叠阶段与用户折痕图逐条一致' + (bad.length ? '（' + bad.join('，') + '）' : ''));
+  ok(expected.length === 24 && !pool.length, '滑翔机 #2：仅保留 24 条实际折痕，无纸边或碎线');
 })();
 
 // ---- 折了再展开（教程里常见）：留折痕、几何回平面、翻面后也能用、3D 能演出来
@@ -483,7 +450,7 @@ SM.list().forEach(function (meta) {
      '鸭翼滑翔机：17 步折完后的折痕与用户工程文件逐条一致（' + hit + '/' + theirs.length + '）');
 })();
 
-// ---- 「三角翼（Delta）」：与用户导出的工程文件逐顶点比对（含「折了再打开」合并成的压痕） ----
+// ---- 「三角翼（Delta）」：与用户导出的工程文件逐顶点比对（保留两次对折和两次打开） ----
 (function () {
   var fs = null, path = null;
   try { fs = require('fs'); path = require('path'); } catch (e) { return; }

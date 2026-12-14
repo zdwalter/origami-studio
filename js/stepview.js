@@ -67,7 +67,7 @@
     var steps = m.steps.map(function (st) { return { title: st.title, description: st.description, op: Object.assign({}, st.op) }; });
     var built = this._buildHistory(steps, m.width, m.height, m.guides);
     this.reset(m.width, m.height);
-    this.model = m;
+    this.model = Object.assign({}, m, { displayAngles: Object.assign({}, m.displayAngles) });
     Object.assign(this, built);
     this._fit(true); this._changed();
     this.onStatus('教程：' + m.name + ' — 点击“下一步”或按 → 键开始');
@@ -219,6 +219,8 @@
     if (!st || !st.op || st.op.type !== 'fold') return false;
     deg = Math.max(0, Math.min(180, Math.round(deg)));
     if (deg >= 180) delete st.op.angle; else st.op.angle = deg;
+    if (this.model && this.model.displayAngles) delete this.model.displayAngles[i];
+    this.angleOverride = null;
 
     var ordinal = i + 1;
     // 只改「这一步折出来的」折痕，后续步骤的折痕不动
@@ -237,15 +239,19 @@
 
   P.setDisplayAngle = function (deg) { this.angleOverride = (deg === null || deg === undefined) ? null : +deg; this.dirty = true; };
 
-  /** 这个作品能不能展开展示（有折角信息） */
-  P.hasOpenMode = function () { return !!(this.model && (this.model.displayOpen || this.model.displayAngles)); };
-
-  P.canShow3D = function () {
-    var m = this.model, self2 = this;
-    if (!m || !this.steps.length) return false;
-    if (m.displayAngles) return true;
-    return this.steps.some(function (s2) { return s2.op && (s2.op.angle !== undefined || s2.op.foldAngle !== undefined); });
+  // 展示姿态只读取已经做到的折叠步骤；操作自身的折角优先，翻面不占折角。
+  P.displayAngles = function () {
+    var defaults = (this.model && this.model.displayAngles) || {}, angles = {};
+    for (var i = 0; i < this.pos; i++) {
+      var op = this.steps[i].op;
+      if (op.type !== 'fold') continue;
+      var deg = op.angle != null ? op.angle : op.foldAngle != null ? op.foldAngle : defaults[i];
+      if (deg != null && deg < 180) angles[i] = this.angleOverride == null ? deg : this.angleOverride;
+    }
+    return angles;
   };
+  P.canShow3D = function () { return Object.keys(this.displayAngles()).length > 0; };
+  P.hasOpenMode = P.canShow3D;
 
   /** 切换到「3D 展开展示」：把折好的成品按折角打开成三维姿态 */
   P.set3D = function (on) {
@@ -260,25 +266,8 @@
   P._draw3D = function (ctx) {
     var self = this, W = this.W, H = this.H;
     var m = this.model || this.state();
-    // 每一步的折角：模型 displayAngles < 这一折操作自带的 angle < 180°；手动覆盖优先
-    var self0 = this, angles = {};
-    this.steps.forEach(function (s2, i) {
-      var base = (m.displayAngles && m.displayAngles[i] !== undefined) ? m.displayAngles[i]
-        : (s2.op && (s2.op.angle !== undefined ? s2.op.angle : s2.op.foldAngle) !== undefined
-          ? (s2.op.angle !== undefined ? s2.op.angle : s2.op.foldAngle) : 180);
-      if (base < 180 && self0.angleOverride != null) base = self0.angleOverride;
-      angles[i] = base;
-    });
-    var openOpt = null;
-    if (m.displayOpen) {
-      var o = { step: m.displayOpen.step, angle: m.displayOpen.angle === undefined ? 90 : m.displayOpen.angle };
-      if (self0.angleOverride != null) o.angle = self0.angleOverride;
-      openOpt = o;
-      angles = {};   // 对称对开时，其余折痕都折平
-      this.steps.forEach(function (s3, i3) { angles[i3] = (m.displayAngles && m.displayAngles[i3] !== undefined) ? m.displayAngles[i3] : 180; });
-    }
     var pose = SF.threeDPose(this.steps.slice(0, this.pos), {
-      width: m.width || 1, height: m.height || 1, angles: angles, openByLine: openOpt || undefined
+      width: m.width || 1, height: m.height || 1, angles: this.displayAngles()
     });
     var mn = pose.min, mx = pose.max;
     var size = Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], 1e-3);
@@ -399,7 +388,14 @@
     if (op.type === 'base') return { type: 'base', op: op };
     if (op.type === 'fold') return { type: 'fold', a: op.a, b: op.b, kind: op.kind, moved: r.moved };
     if (op.type === 'flip') { var c = SF.bounds(before).center; return { type: 'flip', a: [c[0], c[1] - 1], b: [c[0], c[1] + 1], kind: 'valley', moved: 'all' }; }
-    if (op.type === 'crease') return { type: 'crease', a: op.a, b: op.b, kind: op.kind, moved: r.moved };
+    if (op.type === 'crease') return { type: 'crease', a: op.a, b: op.b, kind: op.kind, moved: r.peak.moved, peak: r.peak };
+    if (op.type === 'unfold') {
+      var last = before.ops[before.ops.length - 1];
+      if (last && last.type === 'fold' && last.movedIds) {
+        return { type: 'fold', a: last.a, b: last.b, kind: last.kind, moved: last.movedIds, reverse: true };
+      }
+      if (last && last.type === 'base') return { type: 'base', op: last, reverse: true };
+    }
     if (op.type === 'unfold' || op.type === 'unfoldAll' || op.type === 'unfoldLayer' || op.type === 'peelLayer') return { type: 'instant' };
     return { type: 'rotate', deg: op.deg, center: SF.bounds(before).center };
   };
@@ -420,7 +416,8 @@
   // ------------------------------------------------------------------ animation
   P._animate = function (i, dir) {
     var m = this.meta[i];
-    this.anim = { i: i, dir: dir, t0: performance.now(), meta: m, after: this.history[i + 1] };
+    // 打开上一折：沿原轴倒放折叠动画；步骤进度仍按用户的前进/后退方向走。
+    this.anim = { i: i, dir: m.reverse ? -dir : dir, t0: performance.now(), meta: m, after: this.history[m.reverse ? i : i + 1] };
     this.pos = dir > 0 ? i + 1 : i;
     this._fit();
     this.dirty = true;
@@ -490,7 +487,8 @@
   P._drawables = function () {
     var self = this, a = this.anim;
     var st = a ? a.after : this.state();
-    var faces = SF.visibleFaces(st);
+    // 压痕的最终状态是摊开的整纸，播放时必须使用压下瞬间切分出的翻片。
+    var faces = SF.visibleFaces(a && a.meta.peak || st);
     if (!a) return faces.map(function (f) { return { pts: f.poly.map(self.toScreen, self), face: f, back: f.flipped, light: 1, lift: 0 }; });
     var t = ease(Math.min(1, (performance.now() - a.t0) / DUR));
     var m = a.meta;

@@ -89,7 +89,7 @@
       }),
       presetId: doc.presetId, params: doc.params, foldPercent: doc.foldPercent, removeCutIslands: doc.removeCutIslands,
       flatFoldable: doc.flatFoldable, approximate: doc.approximate, stackedLayers: doc.stackedLayers,
-      curves: doc.curves || undefined };
+      curves: doc.curves || undefined, stepPattern: doc.stepPattern || undefined };
   }
 
   /** Draw a crease pattern into a 2D canvas context (thumbnails, PNG export). */
@@ -288,7 +288,7 @@
 
   function updateCPPanel() {
     var d = S.doc;
-    var lines = CP.normalize(d.lines, { width: d.width, height: d.height });
+    var lines = CP.normalize(d.lines, { width: d.width, height: d.height, stepPattern: d.stepPattern });
     var thumb = $('cpThumb');
     var w = thumb.clientWidth || 260;
     drawCP(thumb, { width: d.width, height: d.height, lines: lines }, { width: w, height: w, dashed: true, lineScale: 1, normalized: true });
@@ -599,10 +599,12 @@
   function newPaper(kind) {
     if (!S.stepView) return;
     stopAuto();
-    var spec = setPaperKind(kind || paperKind());
+    var state = S.stepView.state();
+    var spec = kind === 'custom' ? { w: state.width, h: state.height, name: '长方形纸' } : setPaperKind(kind || paperKind());
     $('stepModelSel').value = '';
     $('stepModelDesc').textContent = '';
     S.stepView.reset(spec.w, spec.h);
+    syncPaperSelect(S.stepView.state());
     renderStepList();
     toast('新纸：' + spec.name + '（' + spec.w.toFixed(3) + ' × ' + spec.h.toFixed(2) + '）');
   }
@@ -610,9 +612,13 @@
   function syncPaperSelect(model) {
     if (!model || !$('stPaper')) return;
     var ratio = model.width / model.height;
-    var kind = Math.abs(ratio - Math.SQRT1_2) < 1e-3 ? 'a4' : 'square';
-    var p = lsGet(LS.prefs, {}); p.paper = kind; lsSet(LS.prefs, p);
-    $('stPaper').value = kind;
+    var sel = $('stPaper'), custom = sel.querySelector('[value="custom"]');
+    if (custom) custom.remove();
+    var kind = Math.abs(ratio - Math.SQRT1_2) < 1e-6 ? 'a4' : Math.abs(ratio - 1) < 1e-6 ? 'square' : 'custom';
+    if (kind === 'custom') {
+      var label = ratio === 2 ? '长方形 2:1' : '自定义 ' + (+model.width.toFixed(4)) + ':' + (+model.height.toFixed(4));
+      sel.add(new Option(label, 'custom')); sel.value = 'custom';
+    } else setPaperKind(kind);
   }
 
   function ensureStepView() {
@@ -626,11 +632,13 @@
         try {
           var v = S.stepView, info = v.getInfo();
           var m = v.model;
-          if (m && m.displayAngles && info.modelSteps > 0 && info.stepIndex >= info.modelSteps) {
+          if (m && v.canShow3D() && info.modelSteps > 0 && info.stepIndex >= info.modelSteps) {
             S.hinted3D = S.hinted3D || {};
             if (!S.hinted3D[m.id]) {
               S.hinted3D[m.id] = 1;
-              setTimeout(function () { toast('折完了！点「3D 展开展示」看看成品的三维样子'); }, 500);
+              setTimeout(function () {
+                if (S.mode === 'step' && v.model === m && v.pos === info.modelSteps) toast('折完了！点「3D 展开展示」看看成品的三维样子');
+              }, 500);
             }
           }
         } catch (e) {}
@@ -671,7 +679,13 @@
     $('stAuto').disabled = !total;
     $('st3D').classList.toggle('primary', v.show3d);
     $('st3D').textContent = v.show3d ? '← 回到平面' : '3D 展开展示';
-    $('st3DAngleWrap').hidden = !v.show3d;
+    $('st3DAngleWrap').hidden = !v.show3d || !v.canShow3D();
+    if (v.show3d && v.canShow3D()) {
+      var activeAngles = Object.values(v.displayAngles());
+      var deg = activeAngles[activeAngles.length - 1];
+      $('st3DAngle').value = deg;
+      $('st3DAngleOut').textContent = activeAngles.every(function (a) { return a === deg; }) ? deg + '°' : '按步骤';
+    }
     $('stUndo').disabled = $('stPrev').disabled = !v.canUndo(); $('stRedo').disabled = $('stNext').disabled = !v.canRedo();
     var curEl = box.querySelector('.current');
     if (curEl && window.innerWidth > 1000) curEl.scrollIntoView({ block: 'nearest' });
@@ -1123,12 +1137,12 @@
       var on = S.stepView.set3D(!S.stepView.show3d);
       this.classList.toggle('primary', on);
       this.textContent = on ? '← 回到平面' : '3D 展开展示';
-      $('st3DAngleWrap').hidden = !on;
+      renderStepList();
     });
     $('stepModelSel').addEventListener('change', function () {
       var v = S.stepView; if (!v) return;
       stopAuto();
-      if (!this.value) { var sp = PAPER[paperKind()]; v.reset(sp.w, sp.h); $('stepModelDesc').textContent = ''; renderStepList(); return; }
+      if (!this.value) { newPaper($('stPaper').value); return; }
       var m = this.selectedOptions[0].stepModel || StepModels.get(this.value);
       if (!m) return;
       v.loadModel(m);

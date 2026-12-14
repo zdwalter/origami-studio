@@ -232,7 +232,7 @@
   P._normalize = function (lines) {
     var w = this.doc.width, h = this.doc.height, out;
     var CPg = global.CP;
-    if (CPg && typeof CPg.normalize === 'function') out = CPg.normalize(lines, { width: w, height: h });
+    if (CPg && typeof CPg.normalize === 'function') out = CPg.normalize(lines, { width: w, height: h, stepPattern: this.doc.stepPattern });
     else out = fallbackNormalize(lines, w, h);
     out = mergeCollinear(out, Math.max(w, h));
     // 两个归一化器都按来源线段传递步骤，重叠部分以后画的段为准。不要按无限直线重猜归属。

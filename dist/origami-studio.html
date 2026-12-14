@@ -994,7 +994,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     opts = opts || {};
     var w = opts.width || 1, h = opts.height || 1;
     var scale = Math.max(w, h), tol = (opts.tolerance || 1e-7) * scale;
-    var snapTol = (opts.snap === undefined ? 1.5e-3 : opts.snap) * scale;
+    // 分步折叠的端点来自精确裁切；手绘吸附容差会把机翼附近不同的铰链合并。
+    var snapTol = (opts.snap === undefined ? (opts.stepPattern ? 1e-6 : 1.5e-3) : opts.snap) * scale;
     // 先把所有端点吸附到网格：避免“差一点点”的重复顶点在 3D 网格里变成细长条三角形
     var rawPts = [];
     (lines || []).forEach(function (l) { if (l && l.a && l.b) { rawPts.push([+l.a[0], +l.a[1]], [+l.b[0], +l.b[1]]); } });
@@ -1120,11 +1121,13 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     return extra;
   }
 
-  function buildGraph(doc) {
+  function buildGraph(doc, forSimulation) {
     var w = doc.width || 1, h = doc.height || 1, tol = 1e-7 * Math.max(w, h);
-    var lines = normalize(doc.lines, { width: w, height: h });
+    // 动力学网格仍使用原来的合并容差，避免近零长度的弹簧。折痕图显示、验证与导出保留精度。
+    var norm = { width: w, height: h, stepPattern: doc.stepPattern && !forSimulation };
+    var lines = normalize(doc.lines, norm);
     var bridges = bridgeIslands(lines, w, h, tol);
-    if (bridges.length) lines = normalize(lines.concat(bridges.map(function (b) { b.type = 'F'; return b; })).sort(function (a, b) { return (a.bridge ? 0 : 1) - (b.bridge ? 0 : 1); }), { width: w, height: h });
+    if (bridges.length) lines = normalize(lines.concat(bridges.map(function (b) { b.type = 'F'; return b; })).sort(function (a, b) { return (a.bridge ? 0 : 1) - (b.bridge ? 0 : 1); }), norm);
     var verts = [], map = {};
     function key(p) { return Math.round(p[0] / tol) + ',' + Math.round(p[1] / tol); }
     function vid(p) {
@@ -1210,7 +1213,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
    */
   function buildMesh(doc, opts) {
     opts = opts || {};
-    var g = buildGraph(doc);
+    var g = buildGraph(doc, true);
     if (opts.removeIslands || doc.removeCutIslands) keepLargestComponent(g);
     var verts = g.vertices, w = g.width, h = g.height;
     var edgeKey = {};
@@ -1326,6 +1329,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     var inc = g.vertices.map(function () { return []; });
     g.edges.forEach(function (e) {
       if (e.type === 'B' || e.type === 'F' || e.type === 'C') return;
+      // 已打开的压痕仍显示在图上，但不参与成品顶点的山谷计数。
+      if (doc.stepPattern && e.angle === 0 && (e.type === 'M' || e.type === 'V')) return;
       inc[e.v[0]].push({ to: e.v[1], type: e.type });
       inc[e.v[1]].push({ to: e.v[0], type: e.type });
     });
@@ -1426,7 +1431,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   function toSVG(doc, opts) {
     opts = opts || {};
     var size = opts.size || 1000, w = doc.width || 1, h = doc.height || 1, pad = opts.pad === undefined ? 20 : opts.pad;
-    var lines = normalize(doc.lines, { width: w, height: h });
+    var lines = normalize(doc.lines, { width: w, height: h, stepPattern: doc.stepPattern });
     var W = w * size + pad * 2, H = h * size + pad * 2;
     var dash = { M: '12 4 2 4', V: '10 6', F: '', U: '4 4', C: '', B: '' };
     var out = ['<?xml version="1.0" encoding="UTF-8"?>',
@@ -3752,7 +3757,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   P._normalize = function (lines) {
     var w = this.doc.width, h = this.doc.height, out;
     var CPg = global.CP;
-    if (CPg && typeof CPg.normalize === 'function') out = CPg.normalize(lines, { width: w, height: h });
+    if (CPg && typeof CPg.normalize === 'function') out = CPg.normalize(lines, { width: w, height: h, stepPattern: this.doc.stepPattern });
     else out = fallbackNormalize(lines, w, h);
     out = mergeCollinear(out, Math.max(w, h));
     // 两个归一化器都按来源线段传递步骤，重叠部分以后画的段为准。不要按无限直线重猜归属。
@@ -5510,8 +5515,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       out.push(nf); moved.push(nf.id);
     });
     if (!moved.length) return { error: '没有可翻折的纸层' };
-    // 记录折痕（纸面坐标）：所有被折动的纸片，只要某条边正好落在折线上，就是一条新折痕。
-    // 这样连“沿已有折痕再折一次”的情况也能记到（那种情况纸片没有被切开，只会整片移动）。
+    // 只有一侧移动、另一侧静止的纸面交界才是折痕。整叠翻动时，旧折痕和
+    // 纸张外边界也可能恰好落在折线上，但它们的两侧没有相对转动。
     pieces.forEach(function (p) {
       if (!p.moving || !p.selected) return;
       var f = p.parent, inv = invert(f.T), pa = apply(inv, a), pb = apply(inv, b);
@@ -5522,16 +5527,17 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       var d = OG.sub(pb, pa);
       seg.sort(function (u, v) { return OG.dot(OG.sub(u, pa), d) - OG.dot(OG.sub(v, pa), d); });
       var A2 = seg[0].slice(), B2 = seg[seg.length - 1].slice();
-      // 同一条折痕只记一次（可能被相邻两片各报一次）
-      var dup = creases.some(function (c) {
-        return (Math.abs(c.a[0] - A2[0]) < 1e-7 && Math.abs(c.a[1] - A2[1]) < 1e-7 && Math.abs(c.b[0] - B2[0]) < 1e-7 && Math.abs(c.b[1] - B2[1]) < 1e-7) ||
-               (Math.abs(c.a[0] - B2[0]) < 1e-7 && Math.abs(c.a[1] - B2[1]) < 1e-7 && Math.abs(c.b[0] - A2[0]) < 1e-7 && Math.abs(c.b[1] - A2[1]) < 1e-7);
-      });
       var valleyOnFront = (kind === 'valley') !== isFlipped(f);
-      if (!dup) creases.push({
-        a: A2, b: B2, type: valleyOnFront ? 'V' : 'M', angle: 180,
-        stage: s.foldCount || 1,                            // 第几次折（1 基），用于按顺序折
-        foldAngle: (s.pendingAngle !== undefined && s.pendingAngle !== null) ? s.pendingAngle : 180  // 这一折折了多少度
+      function record(edge, opened) {
+        if (!edge) return;
+        var c = { a: edge[0], b: edge[1], type: valleyOnFront ? 'V' : 'M', angle: opened ? 0 : 180,
+          stage: s.foldCount, foldAngle: s.pendingAngle };
+        if (!creases.some(function (old) { return lineKey(old) === lineKey(c); })) creases.push(c);
+      }
+      if (!p.whole) record([A2, B2]);  // 这次新切开的面必有静止的另一半
+      else pieces.forEach(function (other) {
+        // 沿老折痕掀开后两片朝向相同：保留本步山谷和动作角度，成品中该段已展平。
+        if (!other.selected) record(sharedSeg([A2, B2], other.poly), isFlipped(f) !== isFlipped(other.parent));
       });
     });
     // 4. reflect & re-layer moving facets
@@ -5574,7 +5580,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       paperLine = [apply(inv0, a), apply(inv0, b)]; paperSide = apply(inv0, sidePt);
     }
     s.ops = (state.ops || []).concat([{ type: 'fold', a: op.a, b: op.b, side: op.side, kind: op.kind, scope: op.scope, stage: s.foldCount, angle: op.angle,
-      movedCens: movedCens, movedPolys: movedPolys, paperLine: paperLine, paperSide: paperSide,
+      movedIds: moved.slice(), movedCens: movedCens, movedPolys: movedPolys, paperLine: paperLine, paperSide: paperSide,
       paperSideSign: Math.sign(OG.orient(paperLine[0], paperLine[1], paperSide)) || 1 }]);
     return { state: s, moved: moved, creases: creases };
   }
@@ -5594,9 +5600,10 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       })) return { a: c.a, b: c.b, type: c.type, angle: 0, stage: c.stage, foldAngle: c.foldAngle };
       return c;
     });
+    var foldedFacets = s.facets;
     var snap = s.snaps.pop();
     s.facets = snap;                 // 几何复原，折痕保留
-    return { state: s, creases: r.creases, moved: [] };
+    return { state: s, creases: r.creases, moved: [], peak: { facets: foldedFacets, moved: r.moved } };
   }
 
   /** 打开：把最近一次折叠的几何还原（折痕保留），对应图纸里的「ひらく / 展开」 */
@@ -5908,7 +5915,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
         foldAngle: c.foldAngle === undefined ? 180 : c.foldAngle  // 折这一下时用的折角
       });
     });
-    return { name: name || '分步折叠折痕', description: '由分步折叠生成的折痕图', width: w, height: h, lines: lines };
+    return { name: name || '分步折叠折痕', description: '由分步折叠生成的折痕图', width: w, height: h, lines: lines, stepPattern: true };
   }
   function serialize(s) { return JSON.stringify(s); }
   function deserialize(str) { var s = typeof str === 'string' ? JSON.parse(str) : str; return clone(s); }
@@ -6178,6 +6185,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
         } else {
           // 完全展开：直接以二维状态为准重新锚定。之前按“折”累计的旋转在
           // 翻面/多层折叠之后会对不上（差一个镜像），而二维结果本身就是正确答案。
+          // 重放后面片编号可能再次使用。清掉已经不存在的子片，避免新面继承旧变换。
+          M = {};
           after.facets.forEach(function (f) { M[f.id] = m3fromT(f.T); });
           if (TK) TK.forEach(function (t) { var Tq = planeTOf(after, t.cen); if (Tq) t.M = m3fromT(Tq); });
         }
@@ -6193,6 +6202,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
           }
         } else {
           while (undoStack.length) undoStack.pop();
+          M = {};
           after.facets.forEach(function (f) { M[f.id] = m3fromT(f.T); });
           if (TK) TK.forEach(function (t) { var Tq = planeTOf(after, t.cen); if (Tq) t.M = m3fromT(Tq); });
         }
@@ -6311,7 +6321,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       return r;
     }
 
-    // 拓扑：取纸片最多的那一步（教程里可能有「折了再展开」，最终状态反而更少片）
+    // 在纸面上保留展开前后的所有分割：面数最多的那一步不一定包含早期的折线。
     var flat = create({ width: width, height: height });
     var prefixStates = [flat];
     steps.forEach(function (st) {
@@ -6319,23 +6329,26 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       if (!r.error) flat = r.state;
       prefixStates.push(flat);
     });
-    // 只有出现「展开」步骤时，最终状态才比中途“少片”，这时才需要用最细分那一步当拓扑
-    var hasUnfold = steps.some(function (st) {
-      var t = st.op && st.op.type; return t === 'unfold' || t === 'unfoldAll' || t === 'unfoldLayer';
-    });
-    var topoState = prefixStates[prefixStates.length - 1], topoIdx = prefixStates.length - 1;
-    if (hasUnfold) {
-      prefixStates.forEach(function (ps, i) {
-        if (ps.facets.length > topoState.facets.length) { topoState = ps; topoIdx = i; }
+    var topoFacets = flat.facets, hasUnfold = false;
+    steps.forEach(function (step, i) {
+      if (!['unfold', 'unfoldLayer', 'unfoldAll'].includes(step.op.type)) return;
+      hasUnfold = true;
+      // 普通折叠只细分面片，所以只需和每次打开前的分区求交。各片始终是凸多边形。
+      var refined = [];
+      topoFacets.forEach(function (face) {
+        prefixStates[i].facets.forEach(function (old) {
+          var part = face.poly, poly = old.poly, sign = Math.sign(OG.polyArea(poly));
+          for (var j = 0; part && j < poly.length; j++) {
+            part = clipHalf(part, poly[j], poly[(j + 1) % poly.length], sign);
+          }
+          if (part) refined.push({ poly: part, layer: face.layer });
+        });
       });
-    }
-    // parent 链（跨状态用：facet id → parent id）
-    var parentMap = {};
-    prefixStates.forEach(function (ps) { ps.facets.forEach(function (f) { if (f.parent !== undefined) parentMap[f.id] = f.parent; }); });
+      topoFacets = refined;
+    });
     // 纸面正面的绕向：三维里 Y = -(y - cy)，纸面坐标里 signedArea < 0 的多边形在三维里是逆时针（正面朝 +z）
     function sArea(poly) { var a = 0; for (var i = 0; i < poly.length; i++) { var q = poly[i], w = poly[(i + 1) % poly.length]; a += q[0] * w[1] - w[0] * q[1]; } return a / 2; }
     var nodes2d = [], tris = [], lineIdx = [], order = [];
-    var topoFacets = topoState.facets;
     topoFacets.forEach(function (f, fi) {
       var idx = f.poly.map(function (_, k) { return k; });
       if (sArea(f.poly) > 0) idx.reverse();
@@ -6356,9 +6369,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     // 三维坐标和求解器一致：X = x - cx, Y = -(y - cy), Z = z
     var cx = width / 2, cy = height / 2;
 
-    var trackInfo = hasUnfold && topoIdx < prefixStates.length - 1
-      ? { facets: topoFacets.map(function (f) { return { id: f.id, poly: f.poly, layer: f.layer, parent: f.parent }; }), parentMap: parentMap }
-      : null;
+    var trackInfo = hasUnfold ? { facets: topoFacets } : null;
     function applyPose(fp) {
       var ramps = rampAt(fp);
       var pose = threeDPose(steps, { width: width, height: height, ramp: ramps, track: trackInfo });
@@ -6604,9 +6615,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   (function () {
     models.push({
       id: 'glider', name: '滑翔机（长方形纸）', difficulty: 3, frontColor: '#63a83a',
-      displayAngles: { 5: 168 },
-      // 展开展示：沿「沿中线对折」那条机身线把两翼对称打开，两翼之间夹角 = angle
-      displayOpen: { step: 8, angle: 90 },
+      // 两翼使用第 10、12 步记录的 90°，不再额外掀开已压平的机头。
       description: '用一张长方形纸（1:√2，A4 比例）折的滑翔机：中折痕 → 两个上角折到中线 → 两条斜边折到中线 → 机头折下 → 对折 → 两侧机翼分别沿斜线折下（只折连通的整叠翻片）。',
       width: Math.SQRT1_2, height: 1,
       steps: [
@@ -6627,26 +6636,26 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   })();
 
   // ---------------------------------------------------------------- 滑翔机 #2（A4 长方形纸）
-  // 11 步原样取自用户按图纸折好后导出的工程文件（steps 数组，含折角 165°/120°）。
-  // 每个折叠阶段的折痕（含山谷方向）都与该工程文件的 doc.lines 逐条比对一致，见 tests/test-stepfold.js。
+  // 用户工程只含纸面折痕，各阶段使用原折痕端点在当时折叠平面上的位置。
+  // 第 7 阶段的一条历史记录在纸张外边界上，不是实际折痕。
   (function () {
+    var w = S2, c = w / 2, y = 0.46, corner = 0.3529414057410835, sideY = 0.8135539220918593;
     models.push({
       id: 'glider2', name: '滑翔机 #2（A4 长方形纸）', difficulty: 3, frontColor: '#e8553d',
-      displayAngles: { 8: 165, 9: 120, 11: 120 },
       description: '图纸 9 格：中线 → 两上角折到中线 → 机头尖角折下 → 放射状收两侧 → 翻面 → 沿中线折 165° → 两侧机翼各折起 120°。',
       width: Math.SQRT1_2, height: 1,
       steps: [
-        { title: '折出中线', description: '沿中线对折压出折痕，再展开。', op: { type: 'crease', a: [0.353553, 0], b: [0.353553, 1], side: [0.12, 0.5], kind: 'valley', scope: 'all' } },
-        { title: '折左上角', description: '左上角沿 45° 斜线折到中线上。', op: { type: 'fold', a: [0.353553, 0], b: [0, 0.353553], side: [0.03, 0.03], kind: 'valley', scope: 'all' } },
-        { title: '折右上角', description: '右上角同样折到中线，顶部成尖角。', op: { type: 'fold', a: [0.353553, 0], b: [0.707107, 0.353553], side: [0.677107, 0.03], kind: 'valley', scope: 'all' } },
-        { title: '机头尖角折下', description: '把机头尖角沿 y≈0.46 的水平折痕折下来，两个上角留在原位。', op: { type: 'fold', a: [0, 0.46], b: [0.707107, 0.46], side: [0.353553, 0.06], kind: 'valley', scope: 'all' } },
-        { title: '收左下角', description: '沿过机头尖角的斜线把左下角收进来。', op: { type: 'fold', a: [0.529718, 0.282917], b: [-0.176164, 0.990024], side: [0, 0.46], kind: 'valley', scope: 'all' } },
-        { title: '收右下角', description: '右侧对称，同样收到中线上。', op: { type: 'fold', a: [0.883271, 0.990024], b: [0.177389, 0.282917], side: [0.707107, 0.46], kind: 'valley', scope: 'all' } },
+        { title: '折出中线', description: '沿中线对折压出折痕，再展开。', op: { type: 'crease', a: [c, 0], b: [c, 1], side: [0.12, 0.5], kind: 'valley', scope: 'all' } },
+        F('折左上角', '左上角沿 45° 斜线折到中线上。', [c, 0], [0, c], [0.03, 0.03]),
+        F('折右上角', '右上角同样折到中线，顶部成尖角。', [c, 0], [w, c], [w - 0.03, 0.03]),
+        F('机头尖角折下', '沿水平线把机头向下翻，尖端落在中线上。', [0, y], [w, y], [c, 0.06]),
+        F('收左上角', '将左上角沿斜线向下、向内折。', [corner, y], [0, sideY], [0, y]),
+        F('收右上角', '右上角同样折向中线。', [w, sideY], [w - corner, y], [w, y]),
         { title: '翻面', description: '把纸整个翻过来。', op: { type: 'flip' } },
-        { title: '沿中线对折（165°）', description: '沿中线把另一半折到背后，折到 165° 留一点厚度。', op: { type: 'fold', a: [0.353553, 0.813554], b: [0.353553, 1.813554], side: [0, 0.906777], kind: 'valley', scope: 'all', angle: 165 } },
-        { title: '折起前机翼（120°）', description: '只取最上层，沿过尖角的折线把机翼折起 120°。', op: { type: 'fold', a: [0.353553, 0.459387], b: [0.735836, 1.383432], side: [0.530636, 0.636777], kind: 'valley', scope: 'topSheet', angle: 120 } },
+        { title: '沿中线对折（165°）', description: '把左半边向前谷折到右半边，折到 165°。', op: { type: 'fold', a: [c, y], b: [c, 1], side: [0, 0.906777], kind: 'valley', scope: 'all', angle: 165 } },
+        { title: '折起前机翼（120°）', description: '只取最上层，沿过尖角的折线把机翼折起 120°。', op: { type: 'fold', a: [0.35380701165674566, y], b: [0.5772081378896368, 1], side: [0.530636, 0.636777], kind: 'valley', scope: 'topSheet', angle: 120 } },
         { title: '翻面', description: '翻到另一面。', op: { type: 'flip' } },
-        { title: '折起后机翼（120°）', description: '另一侧机翼同样折起 120°。完成！', op: { type: 'fold', a: [0.706495, 0.46], b: [0.325013, 1.384376], side: [0.530024, 0.636777], kind: 'valley', scope: 'topSheet', angle: 120 } },
+        { title: '折起后机翼（120°）', description: '另一侧机翼同样折起 120°。完成！', op: { type: 'fold', a: [corner + c, y], b: [0.1300883795716011 + c, 1], side: [0.530024, 0.636777], kind: 'valley', scope: 'topSheet', angle: 120 } },
       ]
     });
   })();
@@ -6656,8 +6665,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   (function () {
     models.push({
       id: 'canard', name: '鸭翼滑翔机（Canard）', difficulty: 3, frontColor: '#3aa757',
-      displayAngles: { 13: 165, 14: 85, 16: 80 },
-      description: '图纸 9 格的鸭翼纸飞机：中线 → 两上角 → 翻面 → 两侧收边 → 折前鸭翼 → 机头折下 → 压出鸭翼折痕 → 沿中线 165° → 两侧机翼 85°/80°。步骤取自实际折叠数据。',
+      description: '图纸 9 格的鸭翼纸飞机：中线 → 两上角 → 翻面 → 两侧收边 → 折前鸭翼 → 机头折下 → 回折鸭翼 → 沿中线 165° → 两侧机翼 85°/80°。步骤取自实际折叠数据。',
       width: Math.SQRT1_2, height: 1,
       steps: [
         { title: '折出中线', description: '沿中线压出折痕再展开（用「压痕」按钮一步就能做）。', op: { type: 'crease', a: [0.353553, 0.0], b: [0.353553, 1.0], side: [0.176777, 0.5], kind: 'valley', scope: 'all' } },
@@ -6671,9 +6679,9 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
         { title: '折前鸭翼（左）', description: '另一侧鸭翼同样折出。', op: { type: 'fold', a: [-2.220446049250313e-16, 0.8535555460738357], b: [0.35355262646319363, 3.7353680615304086e-07], side: [0.2870783849995983, 0.24051429184069212], kind: 'valley', scope: 'topSheet' } },
         { title: '翻面', description: '翻面。', op: { type: 'flip' } },
         { title: '机头折下', description: '把机头部分沿水平线折下来。', op: { type: 'fold', a: [0.8535523229630233, 0.25000133544401937], b: [-0.14644551574621845, 0.24999833098421378], side: [0.35355415472335383, 3.7353680615304086e-07], kind: 'valley', scope: 'all' } },
-        { title: '压出鸭翼折痕', description: '只取最上层，压出鸭翼的折痕（折好即展开）。', op: { type: 'fold', a: [-0.05092333271986765, 0.2993571974364407], b: [0.7567519199854313, 0.29680376199376374], side: [0.353552652493451, 0.4999992928914269], kind: 'valley', scope: 'topSheet' } },
+        { title: '向上回折鸭翼', description: '把刚折下的机头前端沿近水平折线向上翻，保持折好，不展开。', op: { type: 'fold', a: [-0.05092333271986765, 0.2993571974364407], b: [0.7567519199854313, 0.29680376199376374], side: [0.353552652493451, 0.4999992928914269], kind: 'valley', scope: 'topSheet' } },
         { title: '翻面', description: '翻面。', op: { type: 'flip' } },
-        { title: '沿中线对折（165°）', description: '沿中线山折到 165°，机身变薄但仍留有厚度。', op: { type: 'fold', a: [0.35355339059327356, 1.0], b: [0.35355339059327356, 0.0], side: [-2.220446049250313e-16, 0.9267777730369178], kind: 'valley', scope: 'all', angle: 165 } },
+        { title: '沿中线对折（165°）', description: '以翻面后的视角，将左半边沿中线向前谷折到 165°。', op: { type: 'fold', a: [0.35355339059327356, 1.0], b: [0.35355339059327356, 0.0], side: [-2.220446049250313e-16, 0.9267777730369178], kind: 'valley', scope: 'all', angle: 165 } },
         { title: '折起右机翼（85°）', description: '只取最上层，把右机翼折起 85°。', op: { type: 'fold', a: [0.4695010982142787, 1.3882350436906647], b: [0.42192659287644513, 0.34266330112592314], side: [0.7071067811865474, 0.8535555460738357], kind: 'valley', scope: 'topSheet', angle: 85 } },
         { title: '翻面', description: '翻面。', op: { type: 'flip' } },
         { title: '折起左机翼（80°）', description: '另一侧机翼折起 80°，两侧形成上反角。完成！', op: { type: 'fold', a: [0.4695080013641505, 0.34265984955098694], b: [0.4219196897265739, 1.3882315921157289], side: [0.1843209099041767, 0.8535486429239637], kind: 'valley', scope: 'topSheet', angle: 80 } },
@@ -6681,24 +6689,23 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     });
   })();
   // ---------------------------------------------------------------- 三角翼（Delta，A4 长方形纸）
-  // 原样取自用户折好后导出的工程文件（16 步，含 160° / 80° 折角）。
-  // 其中「折一下再打开」的成对步骤合并成一次压痕：折痕与最终几何完全等价
-  // （逐顶点偏差 5.6e-16），但 3D 折叠树才能正确演出来。
+  // 保留原工程的 16 步。第二次对折要压过两层，不能用两次独立的单层压痕替代。
   (function () {
     models.push({
       id: 'delta', name: '三角翼（Delta）', difficulty: 3, frontColor: '#e8553d',
-      displayAngles: { 10: 160, 11: 80, 13: 80 },
-      description: '三角翼纸飞机：左右各折一道留折痕 → 压出横中线 → 下边折上 → 两个斜折 → 再折一道 → 沿中线 160° → 两侧机翼 80°。步骤取自实际折叠数据。',
+      description: '三角翼纸飞机：连续对折两次再依次打开 → 压出横中线 → 下边折上 → 两个斜折 → 再折一道 → 沿中线 160° → 两侧机翼 80°。步骤取自实际折叠数据。',
       width: Math.SQRT1_2, height: 1,
       steps: [
         { title: '翻面', description: '把纸翻过来，让要折的一面朝上。', op: { type: 'flip' } },
-        { title: '左边折到中线（折完打开，留折痕）', description: '左边折到中线上，再打开，留下折痕。', op: { type: 'crease', a: [0.3535533905932738, 0.0], b: [0.3535533905932738, 1.0], side: [0.0, 0.5], kind: 'valley', scope: 'all' } },
-        { title: '右边折到中线（折完打开，留折痕）', description: '右边同样折到中线上再打开。', op: { type: 'crease', a: [0.5303300858899107, 1.0], b: [0.5303300858899107, 0.0], side: [0.7071067811865476, 0.5], kind: 'valley', scope: 'all' } },
+        F('沿竖中线对折', '将左边对齐右边，先不要展开。', [S2 / 2, 0], [S2 / 2, 1], [0, 0.5]),
+        F('两层一起对折', '将重叠的右边折到竖中线，两层一起压实。', [S2 * 0.75, 1], [S2 * 0.75, 0], [S2, 0.5]),
+        { title: '打开第二折', description: '向右打开刚才对折的两层。', op: { type: 'unfold' } },
+        { title: '打开第一折', description: '向左展开整张纸，留下三条竖向折痕。', op: { type: 'unfold' } },
         { title: '翻面', description: '翻面。', op: { type: 'flip' } },
         { title: '压出横中线', description: '压出横向中线的折痕。', op: { type: 'crease', a: [0.7071067811865476, 0.5], b: [-0.2928932188134524, 0.5], side: [0.3535533905932738, 0.0], kind: 'valley', scope: 'all' } },
         { title: '下边折到上方', description: '把下边折到上方。', op: { type: 'fold', a: [-0.1464466094067262, 0.75], b: [0.8535533905932737, 0.75], side: [0.3535533905932738, 1.0], kind: 'valley', scope: 'all' } },
-        { title: '折右侧斜边', description: '沿斜线把右侧折过来。', op: { type: 'fold', a: [-0.0338674863486495, 0.06724028202754961], b: [0.56652826618715, 1.1325618417045504], side: [0.0, 0.75], kind: 'valley', scope: 'all' } },
-        { title: '折左侧斜边', description: '另一侧同样沿斜线折。', op: { type: 'fold', a: [0.12995103444756645, 1.1259784737260745], b: [0.7526174502490766, 0.06268831837317035], side: [0.7071067811865476, 0.75], kind: 'valley', scope: 'all' } },
+        { title: '折左侧斜边', description: '沿斜线把左下角向右上方折。', op: { type: 'fold', a: [-0.0338674863486495, 0.06724028202754961], b: [0.56652826618715, 1.1325618417045504], side: [0.0, 0.75], kind: 'valley', scope: 'all' } },
+        { title: '折右侧斜边', description: '沿另一条斜线把右下角向左上方折。', op: { type: 'fold', a: [0.12995103444756645, 1.1259784737260745], b: [0.7526174502490766, 0.06268831837317035], side: [0.7071067811865476, 0.75], kind: 'valley', scope: 'all' } },
         { title: '再折一道横线', description: '再折一道横向的折。', op: { type: 'fold', a: [-0.058839127705156535, 0.541608922707228], b: [0.7610352970327221, 0.5470618283377897], side: [0.3497348582561424, 0.7493039817069785], kind: 'valley', scope: 'all' } },
         { title: '翻面', description: '翻面。', op: { type: 'flip' } },
         { title: '沿中线对折（160°）', description: '沿中线对折到 160°，机身留一点厚度。', op: { type: 'fold', a: [0.3535533905932738, 0.14040416292441538], b: [0.3535533905932738, -0.8595958370755846], side: [0.0, 0.07020208146220769], kind: 'valley', scope: 'all', angle: 160 } },
@@ -6714,14 +6721,14 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   (function () {
     models.push({
       id: 'shuttle', name: '航天飞机（Shuttle）· 草稿', difficulty: 4, frontColor: '#e8553d',
-      description: '草稿：前 5 步按图纸做出四层三角与前层折角，后面的步骤（含红框那两步）待核对。正方形纸。',
+      description: '草稿：正方形纸，已录入两道压痕、两次对折和底角上折。后续步骤待核对。',
       width: 1, height: 1,
       steps: [
         { title: '压出对角线', description: '把正方形沿一条对角线压出折痕再展开。', op: { type: 'crease', a: [0.0, 0.0], b: [1.0, 1.0], side: [0.85, 0.15], kind: 'valley', scope: 'all' } },
         { title: '压出另一条对角线', description: '另一条对角线也压出折痕。', op: { type: 'crease', a: [0.0, 1.0], b: [1.0, 0.0], side: [0.15, 0.15], kind: 'valley', scope: 'all' } },
         { title: '沿对角线对折', description: '沿对角线对折成一个大三角形。', op: { type: 'fold', a: [0.0, 0.0], b: [1.0, 1.0], side: [0.85, 0.15], kind: 'valley', scope: 'all' } },
         { title: '再对折，收成四层三角', description: '把三角形再对折成四层的直角三角形（跟图纸第 3 格一样，尖朝右）。', op: { type: 'fold', a: [0.0, 1.0], b: [0.5, 0.5], side: [1.0, 1.0], kind: 'valley', scope: 'all' } },
-        { title: '前层下角往下折', description: '只取最上面那一层，把下面的角往下折（图纸第 4–5 格）。', op: { type: 'fold', a: [-2.220446049250313e-16, 0.7200000000000001], b: [0.5, 0.7200000000000001], side: [0.04999999999999978, 1.0000000000000002], kind: 'valley', scope: 'topSheet' } },
+        { title: '底角向上折', description: '沿水平折线把相连的四层底角一起向上折。草稿到此结束。', op: { type: 'fold', a: [-2.220446049250313e-16, 0.7200000000000001], b: [0.5, 0.7200000000000001], side: [0.04999999999999978, 1.0000000000000002], kind: 'valley', scope: 'topSheet' } },
       ]
     });
   })();
@@ -6831,7 +6838,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     var steps = m.steps.map(function (st) { return { title: st.title, description: st.description, op: Object.assign({}, st.op) }; });
     var built = this._buildHistory(steps, m.width, m.height, m.guides);
     this.reset(m.width, m.height);
-    this.model = m;
+    this.model = Object.assign({}, m, { displayAngles: Object.assign({}, m.displayAngles) });
     Object.assign(this, built);
     this._fit(true); this._changed();
     this.onStatus('教程：' + m.name + ' — 点击“下一步”或按 → 键开始');
@@ -6983,6 +6990,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     if (!st || !st.op || st.op.type !== 'fold') return false;
     deg = Math.max(0, Math.min(180, Math.round(deg)));
     if (deg >= 180) delete st.op.angle; else st.op.angle = deg;
+    if (this.model && this.model.displayAngles) delete this.model.displayAngles[i];
+    this.angleOverride = null;
 
     var ordinal = i + 1;
     // 只改「这一步折出来的」折痕，后续步骤的折痕不动
@@ -7001,15 +7010,19 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
 
   P.setDisplayAngle = function (deg) { this.angleOverride = (deg === null || deg === undefined) ? null : +deg; this.dirty = true; };
 
-  /** 这个作品能不能展开展示（有折角信息） */
-  P.hasOpenMode = function () { return !!(this.model && (this.model.displayOpen || this.model.displayAngles)); };
-
-  P.canShow3D = function () {
-    var m = this.model, self2 = this;
-    if (!m || !this.steps.length) return false;
-    if (m.displayAngles) return true;
-    return this.steps.some(function (s2) { return s2.op && (s2.op.angle !== undefined || s2.op.foldAngle !== undefined); });
+  // 展示姿态只读取已经做到的折叠步骤；操作自身的折角优先，翻面不占折角。
+  P.displayAngles = function () {
+    var defaults = (this.model && this.model.displayAngles) || {}, angles = {};
+    for (var i = 0; i < this.pos; i++) {
+      var op = this.steps[i].op;
+      if (op.type !== 'fold') continue;
+      var deg = op.angle != null ? op.angle : op.foldAngle != null ? op.foldAngle : defaults[i];
+      if (deg != null && deg < 180) angles[i] = this.angleOverride == null ? deg : this.angleOverride;
+    }
+    return angles;
   };
+  P.canShow3D = function () { return Object.keys(this.displayAngles()).length > 0; };
+  P.hasOpenMode = P.canShow3D;
 
   /** 切换到「3D 展开展示」：把折好的成品按折角打开成三维姿态 */
   P.set3D = function (on) {
@@ -7024,25 +7037,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   P._draw3D = function (ctx) {
     var self = this, W = this.W, H = this.H;
     var m = this.model || this.state();
-    // 每一步的折角：模型 displayAngles < 这一折操作自带的 angle < 180°；手动覆盖优先
-    var self0 = this, angles = {};
-    this.steps.forEach(function (s2, i) {
-      var base = (m.displayAngles && m.displayAngles[i] !== undefined) ? m.displayAngles[i]
-        : (s2.op && (s2.op.angle !== undefined ? s2.op.angle : s2.op.foldAngle) !== undefined
-          ? (s2.op.angle !== undefined ? s2.op.angle : s2.op.foldAngle) : 180);
-      if (base < 180 && self0.angleOverride != null) base = self0.angleOverride;
-      angles[i] = base;
-    });
-    var openOpt = null;
-    if (m.displayOpen) {
-      var o = { step: m.displayOpen.step, angle: m.displayOpen.angle === undefined ? 90 : m.displayOpen.angle };
-      if (self0.angleOverride != null) o.angle = self0.angleOverride;
-      openOpt = o;
-      angles = {};   // 对称对开时，其余折痕都折平
-      this.steps.forEach(function (s3, i3) { angles[i3] = (m.displayAngles && m.displayAngles[i3] !== undefined) ? m.displayAngles[i3] : 180; });
-    }
     var pose = SF.threeDPose(this.steps.slice(0, this.pos), {
-      width: m.width || 1, height: m.height || 1, angles: angles, openByLine: openOpt || undefined
+      width: m.width || 1, height: m.height || 1, angles: this.displayAngles()
     });
     var mn = pose.min, mx = pose.max;
     var size = Math.max(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2], 1e-3);
@@ -7163,7 +7159,14 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     if (op.type === 'base') return { type: 'base', op: op };
     if (op.type === 'fold') return { type: 'fold', a: op.a, b: op.b, kind: op.kind, moved: r.moved };
     if (op.type === 'flip') { var c = SF.bounds(before).center; return { type: 'flip', a: [c[0], c[1] - 1], b: [c[0], c[1] + 1], kind: 'valley', moved: 'all' }; }
-    if (op.type === 'crease') return { type: 'crease', a: op.a, b: op.b, kind: op.kind, moved: r.moved };
+    if (op.type === 'crease') return { type: 'crease', a: op.a, b: op.b, kind: op.kind, moved: r.peak.moved, peak: r.peak };
+    if (op.type === 'unfold') {
+      var last = before.ops[before.ops.length - 1];
+      if (last && last.type === 'fold' && last.movedIds) {
+        return { type: 'fold', a: last.a, b: last.b, kind: last.kind, moved: last.movedIds, reverse: true };
+      }
+      if (last && last.type === 'base') return { type: 'base', op: last, reverse: true };
+    }
     if (op.type === 'unfold' || op.type === 'unfoldAll' || op.type === 'unfoldLayer' || op.type === 'peelLayer') return { type: 'instant' };
     return { type: 'rotate', deg: op.deg, center: SF.bounds(before).center };
   };
@@ -7184,7 +7187,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   // ------------------------------------------------------------------ animation
   P._animate = function (i, dir) {
     var m = this.meta[i];
-    this.anim = { i: i, dir: dir, t0: performance.now(), meta: m, after: this.history[i + 1] };
+    // 打开上一折：沿原轴倒放折叠动画；步骤进度仍按用户的前进/后退方向走。
+    this.anim = { i: i, dir: m.reverse ? -dir : dir, t0: performance.now(), meta: m, after: this.history[m.reverse ? i : i + 1] };
     this.pos = dir > 0 ? i + 1 : i;
     this._fit();
     this.dirty = true;
@@ -7254,7 +7258,8 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   P._drawables = function () {
     var self = this, a = this.anim;
     var st = a ? a.after : this.state();
-    var faces = SF.visibleFaces(st);
+    // 压痕的最终状态是摊开的整纸，播放时必须使用压下瞬间切分出的翻片。
+    var faces = SF.visibleFaces(a && a.meta.peak || st);
     if (!a) return faces.map(function (f) { return { pts: f.poly.map(self.toScreen, self), face: f, back: f.flipped, light: 1, lift: 0 }; });
     var t = ease(Math.min(1, (performance.now() - a.t0) / DUR));
     var m = a.meta;
@@ -8005,7 +8010,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       }),
       presetId: doc.presetId, params: doc.params, foldPercent: doc.foldPercent, removeCutIslands: doc.removeCutIslands,
       flatFoldable: doc.flatFoldable, approximate: doc.approximate, stackedLayers: doc.stackedLayers,
-      curves: doc.curves || undefined };
+      curves: doc.curves || undefined, stepPattern: doc.stepPattern || undefined };
   }
 
   /** Draw a crease pattern into a 2D canvas context (thumbnails, PNG export). */
@@ -8204,7 +8209,7 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
 
   function updateCPPanel() {
     var d = S.doc;
-    var lines = CP.normalize(d.lines, { width: d.width, height: d.height });
+    var lines = CP.normalize(d.lines, { width: d.width, height: d.height, stepPattern: d.stepPattern });
     var thumb = $('cpThumb');
     var w = thumb.clientWidth || 260;
     drawCP(thumb, { width: d.width, height: d.height, lines: lines }, { width: w, height: w, dashed: true, lineScale: 1, normalized: true });
@@ -8515,10 +8520,12 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   function newPaper(kind) {
     if (!S.stepView) return;
     stopAuto();
-    var spec = setPaperKind(kind || paperKind());
+    var state = S.stepView.state();
+    var spec = kind === 'custom' ? { w: state.width, h: state.height, name: '长方形纸' } : setPaperKind(kind || paperKind());
     $('stepModelSel').value = '';
     $('stepModelDesc').textContent = '';
     S.stepView.reset(spec.w, spec.h);
+    syncPaperSelect(S.stepView.state());
     renderStepList();
     toast('新纸：' + spec.name + '（' + spec.w.toFixed(3) + ' × ' + spec.h.toFixed(2) + '）');
   }
@@ -8526,9 +8533,13 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
   function syncPaperSelect(model) {
     if (!model || !$('stPaper')) return;
     var ratio = model.width / model.height;
-    var kind = Math.abs(ratio - Math.SQRT1_2) < 1e-3 ? 'a4' : 'square';
-    var p = lsGet(LS.prefs, {}); p.paper = kind; lsSet(LS.prefs, p);
-    $('stPaper').value = kind;
+    var sel = $('stPaper'), custom = sel.querySelector('[value="custom"]');
+    if (custom) custom.remove();
+    var kind = Math.abs(ratio - Math.SQRT1_2) < 1e-6 ? 'a4' : Math.abs(ratio - 1) < 1e-6 ? 'square' : 'custom';
+    if (kind === 'custom') {
+      var label = ratio === 2 ? '长方形 2:1' : '自定义 ' + (+model.width.toFixed(4)) + ':' + (+model.height.toFixed(4));
+      sel.add(new Option(label, 'custom')); sel.value = 'custom';
+    } else setPaperKind(kind);
   }
 
   function ensureStepView() {
@@ -8542,11 +8553,13 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
         try {
           var v = S.stepView, info = v.getInfo();
           var m = v.model;
-          if (m && m.displayAngles && info.modelSteps > 0 && info.stepIndex >= info.modelSteps) {
+          if (m && v.canShow3D() && info.modelSteps > 0 && info.stepIndex >= info.modelSteps) {
             S.hinted3D = S.hinted3D || {};
             if (!S.hinted3D[m.id]) {
               S.hinted3D[m.id] = 1;
-              setTimeout(function () { toast('折完了！点「3D 展开展示」看看成品的三维样子'); }, 500);
+              setTimeout(function () {
+                if (S.mode === 'step' && v.model === m && v.pos === info.modelSteps) toast('折完了！点「3D 展开展示」看看成品的三维样子');
+              }, 500);
             }
           }
         } catch (e) {}
@@ -8587,7 +8600,13 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
     $('stAuto').disabled = !total;
     $('st3D').classList.toggle('primary', v.show3d);
     $('st3D').textContent = v.show3d ? '← 回到平面' : '3D 展开展示';
-    $('st3DAngleWrap').hidden = !v.show3d;
+    $('st3DAngleWrap').hidden = !v.show3d || !v.canShow3D();
+    if (v.show3d && v.canShow3D()) {
+      var activeAngles = Object.values(v.displayAngles());
+      var deg = activeAngles[activeAngles.length - 1];
+      $('st3DAngle').value = deg;
+      $('st3DAngleOut').textContent = activeAngles.every(function (a) { return a === deg; }) ? deg + '°' : '按步骤';
+    }
     $('stUndo').disabled = $('stPrev').disabled = !v.canUndo(); $('stRedo').disabled = $('stNext').disabled = !v.canRedo();
     var curEl = box.querySelector('.current');
     if (curEl && window.innerWidth > 1000) curEl.scrollIntoView({ block: 'nearest' });
@@ -9039,12 +9058,12 @@ input[type=color] { width: 34px; height: 24px; border: 1px solid var(--line2); b
       var on = S.stepView.set3D(!S.stepView.show3d);
       this.classList.toggle('primary', on);
       this.textContent = on ? '← 回到平面' : '3D 展开展示';
-      $('st3DAngleWrap').hidden = !on;
+      renderStepList();
     });
     $('stepModelSel').addEventListener('change', function () {
       var v = S.stepView; if (!v) return;
       stopAuto();
-      if (!this.value) { var sp = PAPER[paperKind()]; v.reset(sp.w, sp.h); $('stepModelDesc').textContent = ''; renderStepList(); return; }
+      if (!this.value) { newPaper($('stPaper').value); return; }
       var m = this.selectedOptions[0].stepModel || StepModels.get(this.value);
       if (!m) return;
       v.loadModel(m);

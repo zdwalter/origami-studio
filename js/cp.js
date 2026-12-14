@@ -78,7 +78,8 @@
     opts = opts || {};
     var w = opts.width || 1, h = opts.height || 1;
     var scale = Math.max(w, h), tol = (opts.tolerance || 1e-7) * scale;
-    var snapTol = (opts.snap === undefined ? 1.5e-3 : opts.snap) * scale;
+    // 分步折叠的端点来自精确裁切；手绘吸附容差会把机翼附近不同的铰链合并。
+    var snapTol = (opts.snap === undefined ? (opts.stepPattern ? 1e-6 : 1.5e-3) : opts.snap) * scale;
     // 先把所有端点吸附到网格：避免“差一点点”的重复顶点在 3D 网格里变成细长条三角形
     var rawPts = [];
     (lines || []).forEach(function (l) { if (l && l.a && l.b) { rawPts.push([+l.a[0], +l.a[1]], [+l.b[0], +l.b[1]]); } });
@@ -204,11 +205,13 @@
     return extra;
   }
 
-  function buildGraph(doc) {
+  function buildGraph(doc, forSimulation) {
     var w = doc.width || 1, h = doc.height || 1, tol = 1e-7 * Math.max(w, h);
-    var lines = normalize(doc.lines, { width: w, height: h });
+    // 动力学网格仍使用原来的合并容差，避免近零长度的弹簧。折痕图显示、验证与导出保留精度。
+    var norm = { width: w, height: h, stepPattern: doc.stepPattern && !forSimulation };
+    var lines = normalize(doc.lines, norm);
     var bridges = bridgeIslands(lines, w, h, tol);
-    if (bridges.length) lines = normalize(lines.concat(bridges.map(function (b) { b.type = 'F'; return b; })).sort(function (a, b) { return (a.bridge ? 0 : 1) - (b.bridge ? 0 : 1); }), { width: w, height: h });
+    if (bridges.length) lines = normalize(lines.concat(bridges.map(function (b) { b.type = 'F'; return b; })).sort(function (a, b) { return (a.bridge ? 0 : 1) - (b.bridge ? 0 : 1); }), norm);
     var verts = [], map = {};
     function key(p) { return Math.round(p[0] / tol) + ',' + Math.round(p[1] / tol); }
     function vid(p) {
@@ -294,7 +297,7 @@
    */
   function buildMesh(doc, opts) {
     opts = opts || {};
-    var g = buildGraph(doc);
+    var g = buildGraph(doc, true);
     if (opts.removeIslands || doc.removeCutIslands) keepLargestComponent(g);
     var verts = g.vertices, w = g.width, h = g.height;
     var edgeKey = {};
@@ -410,6 +413,8 @@
     var inc = g.vertices.map(function () { return []; });
     g.edges.forEach(function (e) {
       if (e.type === 'B' || e.type === 'F' || e.type === 'C') return;
+      // 已打开的压痕仍显示在图上，但不参与成品顶点的山谷计数。
+      if (doc.stepPattern && e.angle === 0 && (e.type === 'M' || e.type === 'V')) return;
       inc[e.v[0]].push({ to: e.v[1], type: e.type });
       inc[e.v[1]].push({ to: e.v[0], type: e.type });
     });
@@ -510,7 +515,7 @@
   function toSVG(doc, opts) {
     opts = opts || {};
     var size = opts.size || 1000, w = doc.width || 1, h = doc.height || 1, pad = opts.pad === undefined ? 20 : opts.pad;
-    var lines = normalize(doc.lines, { width: w, height: h });
+    var lines = normalize(doc.lines, { width: w, height: h, stepPattern: doc.stepPattern });
     var W = w * size + pad * 2, H = h * size + pad * 2;
     var dash = { M: '12 4 2 4', V: '10 6', F: '', U: '4 4', C: '', B: '' };
     var out = ['<?xml version="1.0" encoding="UTF-8"?>',

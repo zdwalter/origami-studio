@@ -348,8 +348,8 @@
       out.push(nf); moved.push(nf.id);
     });
     if (!moved.length) return { error: '没有可翻折的纸层' };
-    // 记录折痕（纸面坐标）：所有被折动的纸片，只要某条边正好落在折线上，就是一条新折痕。
-    // 这样连“沿已有折痕再折一次”的情况也能记到（那种情况纸片没有被切开，只会整片移动）。
+    // 只有一侧移动、另一侧静止的纸面交界才是折痕。整叠翻动时，旧折痕和
+    // 纸张外边界也可能恰好落在折线上，但它们的两侧没有相对转动。
     pieces.forEach(function (p) {
       if (!p.moving || !p.selected) return;
       var f = p.parent, inv = invert(f.T), pa = apply(inv, a), pb = apply(inv, b);
@@ -360,16 +360,17 @@
       var d = OG.sub(pb, pa);
       seg.sort(function (u, v) { return OG.dot(OG.sub(u, pa), d) - OG.dot(OG.sub(v, pa), d); });
       var A2 = seg[0].slice(), B2 = seg[seg.length - 1].slice();
-      // 同一条折痕只记一次（可能被相邻两片各报一次）
-      var dup = creases.some(function (c) {
-        return (Math.abs(c.a[0] - A2[0]) < 1e-7 && Math.abs(c.a[1] - A2[1]) < 1e-7 && Math.abs(c.b[0] - B2[0]) < 1e-7 && Math.abs(c.b[1] - B2[1]) < 1e-7) ||
-               (Math.abs(c.a[0] - B2[0]) < 1e-7 && Math.abs(c.a[1] - B2[1]) < 1e-7 && Math.abs(c.b[0] - A2[0]) < 1e-7 && Math.abs(c.b[1] - A2[1]) < 1e-7);
-      });
       var valleyOnFront = (kind === 'valley') !== isFlipped(f);
-      if (!dup) creases.push({
-        a: A2, b: B2, type: valleyOnFront ? 'V' : 'M', angle: 180,
-        stage: s.foldCount || 1,                            // 第几次折（1 基），用于按顺序折
-        foldAngle: (s.pendingAngle !== undefined && s.pendingAngle !== null) ? s.pendingAngle : 180  // 这一折折了多少度
+      function record(edge, opened) {
+        if (!edge) return;
+        var c = { a: edge[0], b: edge[1], type: valleyOnFront ? 'V' : 'M', angle: opened ? 0 : 180,
+          stage: s.foldCount, foldAngle: s.pendingAngle };
+        if (!creases.some(function (old) { return lineKey(old) === lineKey(c); })) creases.push(c);
+      }
+      if (!p.whole) record([A2, B2]);  // 这次新切开的面必有静止的另一半
+      else pieces.forEach(function (other) {
+        // 沿老折痕掀开后两片朝向相同：保留本步山谷和动作角度，成品中该段已展平。
+        if (!other.selected) record(sharedSeg([A2, B2], other.poly), isFlipped(f) !== isFlipped(other.parent));
       });
     });
     // 4. reflect & re-layer moving facets
@@ -412,7 +413,7 @@
       paperLine = [apply(inv0, a), apply(inv0, b)]; paperSide = apply(inv0, sidePt);
     }
     s.ops = (state.ops || []).concat([{ type: 'fold', a: op.a, b: op.b, side: op.side, kind: op.kind, scope: op.scope, stage: s.foldCount, angle: op.angle,
-      movedCens: movedCens, movedPolys: movedPolys, paperLine: paperLine, paperSide: paperSide,
+      movedIds: moved.slice(), movedCens: movedCens, movedPolys: movedPolys, paperLine: paperLine, paperSide: paperSide,
       paperSideSign: Math.sign(OG.orient(paperLine[0], paperLine[1], paperSide)) || 1 }]);
     return { state: s, moved: moved, creases: creases };
   }
@@ -432,9 +433,10 @@
       })) return { a: c.a, b: c.b, type: c.type, angle: 0, stage: c.stage, foldAngle: c.foldAngle };
       return c;
     });
+    var foldedFacets = s.facets;
     var snap = s.snaps.pop();
     s.facets = snap;                 // 几何复原，折痕保留
-    return { state: s, creases: r.creases, moved: [] };
+    return { state: s, creases: r.creases, moved: [], peak: { facets: foldedFacets, moved: r.moved } };
   }
 
   /** 打开：把最近一次折叠的几何还原（折痕保留），对应图纸里的「ひらく / 展开」 */
@@ -746,7 +748,7 @@
         foldAngle: c.foldAngle === undefined ? 180 : c.foldAngle  // 折这一下时用的折角
       });
     });
-    return { name: name || '分步折叠折痕', description: '由分步折叠生成的折痕图', width: w, height: h, lines: lines };
+    return { name: name || '分步折叠折痕', description: '由分步折叠生成的折痕图', width: w, height: h, lines: lines, stepPattern: true };
   }
   function serialize(s) { return JSON.stringify(s); }
   function deserialize(str) { var s = typeof str === 'string' ? JSON.parse(str) : str; return clone(s); }
@@ -1016,6 +1018,8 @@
         } else {
           // 完全展开：直接以二维状态为准重新锚定。之前按“折”累计的旋转在
           // 翻面/多层折叠之后会对不上（差一个镜像），而二维结果本身就是正确答案。
+          // 重放后面片编号可能再次使用。清掉已经不存在的子片，避免新面继承旧变换。
+          M = {};
           after.facets.forEach(function (f) { M[f.id] = m3fromT(f.T); });
           if (TK) TK.forEach(function (t) { var Tq = planeTOf(after, t.cen); if (Tq) t.M = m3fromT(Tq); });
         }
@@ -1031,6 +1035,7 @@
           }
         } else {
           while (undoStack.length) undoStack.pop();
+          M = {};
           after.facets.forEach(function (f) { M[f.id] = m3fromT(f.T); });
           if (TK) TK.forEach(function (t) { var Tq = planeTOf(after, t.cen); if (Tq) t.M = m3fromT(Tq); });
         }
@@ -1149,7 +1154,7 @@
       return r;
     }
 
-    // 拓扑：取纸片最多的那一步（教程里可能有「折了再展开」，最终状态反而更少片）
+    // 在纸面上保留展开前后的所有分割：面数最多的那一步不一定包含早期的折线。
     var flat = create({ width: width, height: height });
     var prefixStates = [flat];
     steps.forEach(function (st) {
@@ -1157,23 +1162,26 @@
       if (!r.error) flat = r.state;
       prefixStates.push(flat);
     });
-    // 只有出现「展开」步骤时，最终状态才比中途“少片”，这时才需要用最细分那一步当拓扑
-    var hasUnfold = steps.some(function (st) {
-      var t = st.op && st.op.type; return t === 'unfold' || t === 'unfoldAll' || t === 'unfoldLayer';
-    });
-    var topoState = prefixStates[prefixStates.length - 1], topoIdx = prefixStates.length - 1;
-    if (hasUnfold) {
-      prefixStates.forEach(function (ps, i) {
-        if (ps.facets.length > topoState.facets.length) { topoState = ps; topoIdx = i; }
+    var topoFacets = flat.facets, hasUnfold = false;
+    steps.forEach(function (step, i) {
+      if (!['unfold', 'unfoldLayer', 'unfoldAll'].includes(step.op.type)) return;
+      hasUnfold = true;
+      // 普通折叠只细分面片，所以只需和每次打开前的分区求交。各片始终是凸多边形。
+      var refined = [];
+      topoFacets.forEach(function (face) {
+        prefixStates[i].facets.forEach(function (old) {
+          var part = face.poly, poly = old.poly, sign = Math.sign(OG.polyArea(poly));
+          for (var j = 0; part && j < poly.length; j++) {
+            part = clipHalf(part, poly[j], poly[(j + 1) % poly.length], sign);
+          }
+          if (part) refined.push({ poly: part, layer: face.layer });
+        });
       });
-    }
-    // parent 链（跨状态用：facet id → parent id）
-    var parentMap = {};
-    prefixStates.forEach(function (ps) { ps.facets.forEach(function (f) { if (f.parent !== undefined) parentMap[f.id] = f.parent; }); });
+      topoFacets = refined;
+    });
     // 纸面正面的绕向：三维里 Y = -(y - cy)，纸面坐标里 signedArea < 0 的多边形在三维里是逆时针（正面朝 +z）
     function sArea(poly) { var a = 0; for (var i = 0; i < poly.length; i++) { var q = poly[i], w = poly[(i + 1) % poly.length]; a += q[0] * w[1] - w[0] * q[1]; } return a / 2; }
     var nodes2d = [], tris = [], lineIdx = [], order = [];
-    var topoFacets = topoState.facets;
     topoFacets.forEach(function (f, fi) {
       var idx = f.poly.map(function (_, k) { return k; });
       if (sArea(f.poly) > 0) idx.reverse();
@@ -1194,9 +1202,7 @@
     // 三维坐标和求解器一致：X = x - cx, Y = -(y - cy), Z = z
     var cx = width / 2, cy = height / 2;
 
-    var trackInfo = hasUnfold && topoIdx < prefixStates.length - 1
-      ? { facets: topoFacets.map(function (f) { return { id: f.id, poly: f.poly, layer: f.layer, parent: f.parent }; }), parentMap: parentMap }
-      : null;
+    var trackInfo = hasUnfold ? { facets: topoFacets } : null;
     function applyPose(fp) {
       var ramps = rampAt(fp);
       var pose = threeDPose(steps, { width: width, height: height, ramp: ramps, track: trackInfo });
