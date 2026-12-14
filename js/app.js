@@ -150,6 +150,7 @@
     catch (e) { console.error(e); toast('无法生成网格：' + e.message, true); return; }
     if (!mesh.tris.length) { toast('折痕图没有可用的面', true); return; }
     S.mesh = mesh;
+    S.poseSource = null; syncPoseControls(false);
     S.poseModel = null;                          // 换回普通文档时清掉折叠树模型
     if ($('cpCard')) $('cpCard').hidden = false;
     if ($('poseCard')) $('poseCard').hidden = true;
@@ -178,7 +179,8 @@
   }
 
   function setTarget(pct, fromUser) {
-    S.target = Math.max(-1, Math.min(1, pct));
+    S.target = Math.max(S.poseModel ? 0 : -1, Math.min(1, pct));
+    if (S.poseModel && fromUser) S.fitPending = true;
     $('foldRange').value = Math.round(S.target * 100);
     $('foldVal').textContent = Math.round(S.target * 100) + '%';
     S.settled = 0;
@@ -224,7 +226,7 @@
       if (S.settled < 90 || s.grab) {
         // as many solver iterations as fit in ~9 ms
         var budget = 9, t0 = performance.now(), iters = 0, batch = 10;
-        while (performance.now() - t0 < budget && iters < 400) { s.step(batch); iters += batch; }
+        while (!s.isPose && performance.now() - t0 < budget && iters < 400) { s.step(batch); iters += batch; }
         S.itersPerFrame = iters;
         var ke = s.kinetic();
         // 只在“折完了、而且纸静止了”之后才慢慢把纸面转正：
@@ -262,12 +264,12 @@
     var s = S.solver, m = S.mesh;
     if (!s) return;
     var c = { M: 0, V: 0, U: 0 };
-    m.hinges.forEach(function (h) { if (c[h.type] !== undefined) c[h.type]++; });
+    (s.isPose ? S.doc.lines : m.hinges).forEach(function (h) { if (c[h.type] !== undefined) c[h.type]++; });
     $('stNodes').textContent = s.n + ' / ' + m.tris.length;
     $('stCreases').textContent = c.M + ' / ' + c.V + ' / ' + c.U;
-    $('stErr').textContent = s.creaseError().toFixed(2) + '°';
-    $('stStrain').textContent = (s.strain().max * 100).toFixed(3) + '%';
-    $('stIter').textContent = S.itersPerFrame ? S.itersPerFrame : '静止';
+    $('stErr').textContent = s.isPose ? '—' : s.creaseError().toFixed(2) + '°';
+    $('stStrain').textContent = s.isPose ? '—' : (s.strain().max * 100).toFixed(3) + '%';
+    $('stIter').textContent = s.isPose ? '步骤回放' : S.itersPerFrame ? S.itersPerFrame : '静止';
     $('stContacts').textContent = s.params.collision ? (s.collisions || 0) + ' 处' : '已关闭';
     $('stFps').textContent = S.fps.toFixed(0) + ' fps';
   }
@@ -276,6 +278,10 @@
     var d = S.doc;
     $('modelName').textContent = d.name || '未命名';
     var st = CP.stats(d);
+    if (S.poseModel) {
+      st.counts = { M: 0, V: 0, C: 0 };
+      d.lines.forEach(function (l) { if (l.type === 'M' || l.type === 'V') st.counts[l.type]++; });
+    }
     $('modelInfo').textContent = '纸张 ' + (+d.width.toFixed(3)) + ' × ' + (+d.height.toFixed(3)) + ' · ' + st.counts.M + ' 山折 · ' + st.counts.V + ' 谷折' + (st.counts.C ? ' · ' + st.counts.C + ' 剪切' : '');
     document.title = (d.name || '未命名') + ' · 纸境 折纸仿真平台';
   }
@@ -306,6 +312,7 @@
   // ------------------------------------------------------------------ documents
   function loadDoc(doc, opts) {
     opts = opts || {};
+    clearTimeout(S.rebuildTimer);
     S.doc = cleanDoc(doc);
     S.presetId = opts.presetId || doc.presetId || null;
     if (S.editor && opts.toEditor !== false) S.editor.setDoc(S.doc, { resetHistory: opts.resetHistory !== false });
@@ -317,11 +324,9 @@
     saveCurrent();
     if (!opts.fromHash && /#cp=/.test(location.hash)) history.replaceState(null, '', location.href.split('#')[0]);
     S.editorTouched = false;
-    // 在折痕设计里换了/新载入折痕图时，把“当前模型的山/谷”记为基线：之后改的才写回
-    if (S.mode === 'design' && S.editor && S.stepView && S.stepView.getSteps && S.stepView.getSteps().length) {
-      S.stepKindLink = true;
-      S.stepKindBase = cpGeomMap(S.editor.doc.lines);
-    }
+    S.stepKindLink = opts.stepSource || null;
+    S.stepKindBase = S.editor && S.stepKindLink ? cpGeomMap(S.editor.doc.lines) : null;
+    updateWriteBack();
   }
   function loadPreset(id, vals, opts) {
     var doc = CPPatterns.create(id, vals);
@@ -449,25 +454,9 @@
           if (!confirm('删除作品“' + it.name + '”？')) return;
           var l = getMine(); l.splice(i, 1); lsSet(LS.mine, l); renderMine(); return;
         }
-        if (it.steps && it.steps.length) {
-          // 带步骤的作品：回到分步折叠模式，按保存时的顺序逐歩重放
-          switchMode('step');
-          setTimeout(function () {
-            var model = {
-              id: 'mine-' + it.time, name: it.name, width: (it.doc && it.doc.width) || 1, height: (it.doc && it.doc.height) || 1,
-              frontColor: S.front, difficulty: 1, description: '我的作品：' + it.name + '（' + it.steps.length + ' 步）', steps: it.steps
-            };
-            var sel = $('stepModelSel');
-            var old = sel.querySelector('option[value="' + model.id + '"]');
-            if (old) old.remove();
-            var opt = document.createElement('option');
-            opt.value = model.id; opt.textContent = model.name; sel.appendChild(opt);
-            sel.value = model.id;
-            S.stepView.loadModel(model);
-            syncPaperSelect(model);          // 纸张选择器跟着模型的纸张走（正方形 / A4）
-            $('stepModelDesc').textContent = model.description;
-            toast('已载入分步作品：' + it.name + '（' + it.steps.length + ' 步，可逐步回看）');
-          }, 60);
+        if (it.steps && (it.steps.length || it.guides)) {
+          try { openStepProject(it, it.name); }
+          catch (err) { toast('未载入作品：' + err.message, true); }
           return;
         }
         if (S.mode === 'step') switchMode('sim');
@@ -478,26 +467,52 @@
       drawCP(b.querySelector('canvas'), it.doc, { width: 52, height: 52 });
     });
   }
-  function saveToMine() {
-    var steps = (S.mode === 'step' && S.stepView) ? S.stepView.getSteps().map(function (st) { return { title: st.title, description: st.description, op: st.op }; }) : null;
-    if (S.mode === 'step' && S.stepView) {
-      // 作品里存“全部步骤折完”的折痕图：缩略图才是完整作品，而不是当前这一步的样子
-      var fin = S.stepView.getFinalCreasePattern ? S.stepView.getFinalCreasePattern() : currentDoc();
-      var sel2 = $('stepModelSel');
-      var nm2 = sel2 && sel2.selectedOptions[0] ? sel2.selectedOptions[0].textContent.replace(/（.*$/, '').trim() : '分步折叠';
-      fin.name = nm2 + ' 折痕'; fin.description = '由分步折叠生成的折痕图';
-      S.doc = fin;
+  // 「我的作品」与项目文件共用同一份快照。独立编辑的折痕图不能被后台的旧步骤替换。
+  function projectSnapshot() {
+    var v = S.stepView, doc = currentDoc();
+    var out = { app: 'origami-studio', version: 1, doc: doc, front: S.front, back: S.back, sim: S.sim, target: S.target };
+    var fromSteps = S.mode === 'step' || (v && S.poseSource === v.state()) || (linkedDesign() && !S.editorTouched);
+    if (fromSteps && v && (v.steps.length || v.guides.length)) {
+      out.steps = v.getSteps().map(function (st) { return { title: st.title, description: st.description, op: st.op }; });
+      out.stepIndex = v.pos;
+      if (v.guides.length) out.guides = v.guides;
+      out.width = v.state().width; out.height = v.state().height;
+      if (S.mode !== 'sim') { out.front = $('stFront').value; out.back = $('stBack').value; }
     }
-    var defName = (S.doc.name || '我的折纸').replace(/\s*折痕$/, '');
-    var name = prompt('作品名称（会连同折叠顺序一起保存）', defName);
+    return out;
+  }
+  function openStepProject(project, name) {
+    var v = ensureStepView(), doc = project.doc;
+    var model = { id: 'project', name: name, width: project.width || doc.width, height: project.height || doc.height,
+      steps: project.steps, guides: project.guides };
+    if (![model.width, model.height].every(function (n) { return Number.isFinite(n) && n > 0; })) throw new Error('纸张尺寸无效');
+    stopAuto();
+    v.loadModel(model); // 成功后才替换画布、选择器和配色
+    switchMode('step');
+    var sel = $('stepModelSel'), opt = sel.querySelector('option[value="project"]');
+    if (!opt) { opt = document.createElement('option'); opt.value = 'project'; sel.appendChild(opt); }
+    opt.textContent = name; opt.stepModel = model; sel.value = model.id;
+    syncPaperSelect(model);
+    $('stFront').value = project.front || S.front; $('stBack').value = project.back || S.back;
+    v.setPaperColors($('stFront').value, $('stBack').value);
+    v.gotoStep(Number.isInteger(project.stepIndex) ? project.stepIndex : model.steps.length, true);
+    $('stepModelDesc').textContent = '已载入作品 · 共 ' + model.steps.length + ' 步';
+    $('stStatus').textContent = '已恢复到第 ' + v.pos + ' 步，可以继续折叠';
+    toast('已载入：' + name + '（' + v.pos + ' / ' + model.steps.length + ' 步）');
+  }
+  function saveToMine() {
+    var item = projectSnapshot();
+    if (item.steps) item.doc = S.stepView.getFinalCreasePattern();
+    var defName = (item.doc.name || '我的折纸').replace(/\s*折痕$/, '');
+    var name = prompt(item.steps ? '作品名称（保存步骤和当前进度）' : '作品名称（保存当前折痕图）', defName);
     if (name === null) return;
-    S.doc.name = name.trim() || '我的折纸';
-    var list = getMine();
-    list.unshift({ name: S.doc.name, time: Date.now(), doc: S.doc, target: S.target, steps: steps || undefined });
+    item.name = name.trim() || '我的折纸'; item.time = Date.now();
+    item.doc = Object.assign({}, item.doc, { name: item.name });
+    var list = getMine(); list.unshift(item);
     if (list.length > 60) list.length = 60;
     if (!lsSet(LS.mine, list)) { toast('保存失败：浏览器存储空间不足', true); return; }
-    updateInfo(); renderMine(); saveCurrent();
-    toast(steps && steps.length ? ('已保存到“我的作品”（含 ' + steps.length + ' 步顺序）') : '已保存到“我的作品”');
+    renderMine(); saveCurrent();
+    toast(item.steps ? ('已保存到“我的作品”（含 ' + item.steps.length + ' 步顺序）') : '已保存到“我的作品”（折痕图）');
   }
 
   // ------------------------------------------------------------------ modes
@@ -505,30 +520,18 @@
     if (mode === S.mode) return;
     S.mode = mode;
     $('app').dataset.mode = mode;
-    // 「写回分步折叠」：只要分步折叠里有步骤，在折痕设计里就显示（不一定非要从分步折叠送过来）
-    if ($('edWriteBack')) {
-      var hasSteps = !!(S.stepView && S.stepView.getSteps && S.stepView.getSteps().length);
-      $('edWriteBack').hidden = !(mode === 'design' && hasSteps);
-      if (mode === 'design' && hasSteps && !S.stepKindLink) S.stepKindLink = true;
+    if (mode !== 'step') stopAuto(); else ensureStepView();
+    if (mode === 'design') {
+      ensureEditor();
+      if (S.poseModel && S.editorTouched) {
+        S.doc = S.designDraft || S.editor.getDoc();
+        rebuild({ fit: true });
+      } else if (S.poseModel) loadDoc(S.doc, { stepSource: S.poseSource });
     }
+    updateWriteBack();
     $$('.mode-tab').forEach(function (b) { var on = b.dataset.mode === mode; b.classList.toggle('active', on); b.setAttribute('aria-selected', on); });
     requestAnimationFrame(function () {
       if (S.renderer) { S.renderer.resize(); S.renderer.fit(false); S.renderer.dirty = true; }
-      if (mode === 'design') {
-        ensureEditor();
-        // 进折痕设计时，如果编辑器里不是分步折叠的折痕图，自动载入当前模型的折痕（带“第几步”）
-        setTimeout(function () {
-          if (S.mode !== 'design' || !S.editor || !S.stepView) return;
-          var steps = S.stepView.getSteps ? S.stepView.getSteps() : [];
-          if (!steps.length) return;
-          var hasStage = (S.editor.doc.lines || []).some(function (l) { return l.stage; });
-          if (hasStage) return;
-          var cp = S.stepView.getCreasePattern();
-          if (!cp || !cp.lines || !cp.lines.length) return;
-          loadDoc(cp, { foldPercent: 0.9 });
-        }, 120);
-      }
-      if (mode === 'step') ensureStepView();
       if (S.editor && S.editor.resize) S.editor.resize();
       if (S.stepView && S.stepView.resize) S.stepView.resize();
       if (mode === 'design' && S.editor && S.editor.fit) S.editor.fit();
@@ -553,11 +556,7 @@
       onSelectionChange: function () { }
     });
     S.editor.setDoc(S.doc, { resetHistory: true });
-    // 编辑器刚建好/换图后，把当前折痕的山/谷记成基线（之后用户改的才写回）
-    if (S.stepView && S.stepView.getSteps && S.stepView.getSteps().length) {
-      S.stepKindLink = true;
-      S.stepKindBase = cpGeomMap(S.editor.doc.lines);
-    }
+    if (linkedDesign()) S.stepKindBase = cpGeomMap(S.editor.doc.lines);
     applyGrid();
     S.editor.setLineType(currentLineType());
     S.editor.setDefaultAngle(+$('lineAngle').value || 180);
@@ -599,6 +598,7 @@
   /** 按纸张新建一张纸（清空教程选择与步骤） */
   function newPaper(kind) {
     if (!S.stepView) return;
+    stopAuto();
     var spec = setPaperKind(kind || paperKind());
     $('stepModelSel').value = '';
     $('stepModelDesc').textContent = '';
@@ -656,190 +656,79 @@
     var box = $('stSteps');
     if (!steps.length) box.innerHTML = '<li class="user"><div><b>自由折叠</b><span>用工具栏中的工具在纸上自由折叠，或从上方选择教程模型。</span></div></li>';
     else box.innerHTML = steps.map(function (st, i) {
-      var cls = i < cur ? 'done' : i === cur ? 'current' : '';
+      var cls = i + 1 < cur ? 'done' : i + 1 === cur ? 'current' : '';
       var isFold = st.op && st.op.type === 'fold';
       var ang = isFold && st.op.angle !== undefined ? st.op.angle : (isFold ? 180 : null);
       var badge = (ang === null || ang >= 180) ? '' : '<em class="ang">' + ang + '°</em>';
-      return '<li class="' + cls + (st.user ? ' user' : '') + '" data-i="' + i + '"><div><b>' + esc(st.title || ('步骤 ' + (i + 1))) + badge + '</b><span>' + esc(st.description || '') + '</span></div></li>';
+      return '<li class="' + cls + (st.user ? ' user' : '') + '" data-i="' + i + '" tabindex="0" role="button"' + (cls === 'current' ? ' aria-current="step"' : '') + '><div><b>' + esc(st.title || ('步骤 ' + (i + 1))) + badge + '</b><span>' + esc(st.description || '') + '</span></div></li>';
     }).join('');
     var total = info && info.modelSteps !== undefined ? info.modelSteps : steps.length;
     $('stStepNo').textContent = (info ? Math.min(cur, total) : 0) + ' / ' + total;
+    $('stTimeline').hidden = !total;
+    $('stSeek').max = total; $('stSeek').value = cur;
+    $('stSeek').setAttribute('aria-valuetext', '第 ' + cur + ' 步，共 ' + total + ' 步');
+    $('stFirst').disabled = cur === 0; $('stLast').disabled = cur === total;
+    $('stAuto').disabled = !total;
+    $('st3D').classList.toggle('primary', v.show3d);
+    $('st3D').textContent = v.show3d ? '← 回到平面' : '3D 展开展示';
+    $('st3DAngleWrap').hidden = !v.show3d;
     $('stUndo').disabled = $('stPrev').disabled = !v.canUndo(); $('stRedo').disabled = $('stNext').disabled = !v.canRedo();
-    var curEl = box.querySelector('.current'); if (curEl && curEl.scrollIntoView) curEl.scrollIntoView({ block: 'nearest' });
+    var curEl = box.querySelector('.current');
+    if (curEl && window.innerWidth > 1000) curEl.scrollIntoView({ block: 'nearest' });
   }
-  /** 折痕的几何键（忽略类型），用来判断“同一条折痕的山/谷变没变” */
-  function cpLineGeo(l) {
-    var a = l.a, b = l.b;
-    var lo = (a[0] < b[0] || (a[0] === b[0] && a[1] <= b[1])) ? a : b;
-    var hi = lo === a ? b : a;
-    return lo[0].toFixed(6) + ',' + lo[1].toFixed(6) + ',' + hi[0].toFixed(6) + ',' + hi[1].toFixed(6);
-  }
-  function cpSnapshot(lines) {
-    var map = {};
-    (lines || []).forEach(function (l) {
-      if (!l.stage || (l.type !== 'V' && l.type !== 'M')) return;
-      map[cpLineGeo(l)] = { type: l.type, stage: l.stage };
-    });
-    return map;
-  }
-
-  /** 判断某条线的中点是否落在折痕线段上（用于把折痕对回编辑器里的线） */
-  function lineCoversMid(mid, l) {
-    var dx = l.b[0] - l.a[0], dy = l.b[1] - l.a[1], L = Math.hypot(dx, dy);
-    if (L < 1e-12) return false;
-    var d = Math.abs((mid[0] - l.a[0]) * dy - (mid[1] - l.a[1]) * dx) / L;
-    if (d > 2e-6) return false;
-    var t = ((mid[0] - l.a[0]) * dx + (mid[1] - l.a[1]) * dy) / (L * L);
-    return t > -0.03 && t < 1.03;
-  }
-  /** 送图时的基线：每条折痕的步骤号 + 中点 + 当时的山/谷 */
-  function cpBaseSegs(doc) {
-    var out = [];
-    (doc.lines || []).forEach(function (l) {
-      if (!l.stage || (l.type !== 'V' && l.type !== 'M')) return;
-      out.push({ stage: l.stage, mid: [(l.a[0] + l.b[0]) / 2, (l.a[1] + l.b[1]) / 2], type: l.type });
-    });
-    return out;
-  }
-  /** 按“第几步”汇总折痕类型：stage → {V: n, M: n}（一条折可能产生好几段折痕） */
-  function cpStageTypes(lines) {
-    var map = {};
-    (lines || []).forEach(function (l) {
-      if (!l.stage || (l.type !== 'V' && l.type !== 'M')) return;
-      var m = map[l.stage] || (map[l.stage] = { V: 0, M: 0 });
-      m[l.type]++;
-    });
-    return map;
-  }
-
-  /**
-   * 折痕设计 → 分步折叠：算出每个步骤在折痕设计里现在是什么山/谷。
-   * 做法：拿模型折痕图里每条折痕（带步骤号）的中点，去看折痕设计里覆盖它的那条线的类型，
-   * 按步骤号投票。这样不怕编辑器把同几何的折痕合并/重排。
-   */
-  function cpStageVotes(stepView, edLines) {
-    var cp = stepView.getCreasePattern();
-    var cur = edLines || [];
-    var votes = {};
-    cp.lines.forEach(function (l) {
-      if (l.type === 'B' || !l.stage) return;
-      var mid = [(l.a[0] + l.b[0]) / 2, (l.a[1] + l.b[1]) / 2];
-      var hit = null;
-      for (var i = 0; i < cur.length && !hit; i++) {
-        if (cur[i].type !== 'V' && cur[i].type !== 'M') continue;
-        if (lineCoversMid(mid, cur[i])) hit = cur[i];
-      }
-      if (!hit) return;
-      var m = votes[l.stage] || (votes[l.stage] = { V: 0, M: 0 });
-      m[hit.type]++;
-    });
-    var out = {};
-    Object.keys(votes).forEach(function (st) {
-      var v = votes[st];
-      if (v.V + v.M < 1) return;
-      out[st] = v.M > v.V ? 'M' : 'V';
-    });
-    return out;
-  }
-
-  /** 折痕线的几何键（不看类型）：同一条线在归一化前后保持一致 */
-  function cpGeomKey(l) {
-    var a = l.a, b = l.b;
-    var lo = (a[0] < b[0] || (a[0] === b[0] && a[1] <= b[1])) ? a : b;
-    var hi = lo === a ? b : a;
-    return lo[0].toFixed(5) + ',' + lo[1].toFixed(5) + ',' + hi[0].toFixed(5) + ',' + hi[1].toFixed(5);
-  }
-  /** 按“同一条线”汇总山/谷数量与所属步骤：{geomKey: {V, M, stage}} */
+  // 归一化后按“来源步骤 + 两个完整端点”比较。不能用包围盒：两条对角线会撞键。
   function cpGeomMap(lines) {
-    var map = {};
-    (lines || []).forEach(function (l) {
-      if (l.type !== 'V' && l.type !== 'M') return;
-      var k = cpGeomKey(l);
-      var m = map[k] || (map[k] = { V: 0, M: 0, stage: null });
-      m[l.type]++;
-      if (m.stage === null && l.stage) m.stage = l.stage;
+    var map = Object.create(null);
+    function point(p) { return Math.round(p[0] * 1e7) + ',' + Math.round(p[1] * 1e7); }
+    lines.forEach(function (l) {
+      if (!l.stage || (l.type !== 'V' && l.type !== 'M')) return;
+      var key = l.stage + ':' + [point(l.a), point(l.b)].sort().join('|');
+      map[key] = { stage: l.stage, type: l.type };
     });
     return map;
   }
-  /** 对比“送入时”和“现在”，找出山/谷被改过的线 → [{stage, type}] */
-  function cpDiffTypes(base, cur) {
-    var out = [];
-    Object.keys(cur).forEach(function (k) {
-      var b = base[k], c = cur[k];
-      if (!c || !c.stage || !b) return;
-      if (b.V === c.V && b.M === c.M) return;          // 这条线上山/谷数量没变
-      var type = (c.M > b.M) ? 'M' : 'V';              // 哪一类变多，就是被改成哪一类
-      out.push({ stage: c.stage, type: type });
-    });
-    var seen = {};
-    return out.filter(function (x) { if (seen[x.stage]) return false; seen[x.stage] = 1; return true; });
+  function linkedDesign() {
+    return !!(S.stepView && S.stepKindLink && S.stepKindLink === S.stepView.state());
   }
-
-  /**
-   * 「写回分步折叠」：把折痕设计里**改过的**山/谷写回分步折叠并自动重折。
-   * 判定用的是“同一条线上 M/V 的数量变化”，所以一条折痕在多层里成对记录（V/M 各一条）
-   * 也能认出你改的是哪一条，不会因为“还有另一条 V”而误判成“已一致”。
-   */
+  function updateWriteBack() {
+    $('edWriteBack').hidden = S.mode !== 'design' || !linkedDesign();
+  }
   function writeBackToSteps() {
-    if (!S.stepView || !S.editor) { toast('先用「折痕 → 折痕设计」从分步折叠送一张折痕图过来', true); return; }
-    var v = S.stepView, steps = v.getSteps();
-    if (!steps.length) { toast('分步折叠里还没有步骤', true); return; }
-    var cur = cpGeomMap(S.editor.doc.lines);
-    if (!S.stepKindBase) {
-      S.stepKindBase = cur;
-      toast('已记录当前状态：之后再改折痕的山/谷，点这里就会写回');
-      return;
-    }
-    var changed = cpDiffTypes(S.stepKindBase, cur);
-    if (!changed.length) {
-      toast('没有检测到山/谷改动（先用「改类型」改折痕，再点写回）');
-      return;
-    }
-    var todo = changed.filter(function (c) {
-      var step = steps[c.stage - 1];
-      if (!step || !step.op || (step.op.type !== 'fold' && step.op.type !== 'crease')) return false;
-      return step.op.kind !== (c.type === 'M' ? 'mountain' : 'valley');
+    if (!linkedDesign() || !S.editor || !S.stepKindBase) { toast('步骤已变化，请从分步折叠重新送入折痕图', true); return; }
+    var v = S.stepView, steps = v.getSteps(), cur = cpGeomMap(S.editor.doc.lines);
+    var changes = {}, fixed = false;
+    Object.keys(cur).forEach(function (key) {
+      var line = cur[key], orig = S.stepKindBase[key];
+      if (!orig || orig.type === line.type) return;
+      var step = steps[line.stage - 1];
+      if (!step || !['fold', 'crease'].includes(step.op.type)) { fixed = true; return; }
+      // 背面折痕与操作的山谷正好相反；纸面某段翻向，应该反转原步骤，而非照抄新类型。
+      changes[line.stage] = step.op.kind === 'mountain' ? 'valley' : 'mountain';
     });
-    if (!todo.length) { toast('改动和分步折叠里的折向一致，不用写回'); return; }
-    var msg = '把折痕设计里的改动写回分步折叠（' + todo.length + ' 步）？\n' +
-              todo.map(function (t) { return '第 ' + t.stage + ' 步 → ' + (t.type === 'M' ? '山折' : '谷折'); }).join('\n') +
-              '\n\n点确定后会自动重折。';
+    var ids = Object.keys(changes);
+    if (!ids.length) {
+      toast(fixed ? '基本型的收拢折痕不能逐条改向。可导出修改后的折痕图。' : '未检测到已有步骤的山谷变化');
+      return;
+    }
+    var msg = '写回以下 ' + ids.length + ' 步并自动重折？' + '\n' + ids.map(function (i) {
+      return '第 ' + i + ' 步 → ' + (changes[i] === 'mountain' ? '山折' : '谷折');
+    }).join('\n') + '\n\n同一步的所有折痕会一起反向。新增、删除的线和基本型内部折痕不写回。';
     if (!window.confirm(msg)) return;
-    var n = 0;
-    todo.forEach(function (t) {
-      var si = t.stage - 1;
-      if (!v.setStepKind(si, t.type === 'M' ? 'mountain' : 'valley')) return;
-      n++;
-      var stp = v.getSteps()[si];
-      if (stp && /^(谷折|山折)/.test(stp.title || '')) stp.title = stp.title.replace(/^(谷折|山折)/, t.type === 'M' ? '山折' : '谷折');
-    });
-    S.stepKindBase = cpGeomMap(v.getCreasePattern().lines);   // 重折后重建基线
+    try { v.setStepKinds(changes); }
+    catch (e) { toast('未写回，原步骤已保留。' + e.message, true); return; }
     S.editorTouched = false;
-    renderStepList();
-    if (S.syncStepEditor) S.syncStepEditor();
     switchMode('step');
-    toast(n ? ('已写回 ' + n + ' 步并自动重折') : '没有需要改的步骤');
+    toast('已写回 ' + ids.length + ' 步并自动重折');
   }
 
-  /**
-   * 把分步折叠的折痕图送进「折痕设计」，并建立联动：
-   * 在设计里改某条折痕的 山/谷，会按 stage 找到对应那一步、改向并自动重折。
-   */
   function stepToDesign() {
     var v = S.stepView; if (!v) return;
     if (v.anim) v._finishAnim();
-    var doc = v.getCreasePattern();
-    if (!doc || !doc.lines || !doc.lines.length) { toast('还没有折痕，先折几下吧', true); return; }
-    var name = ($('stepModelSel').selectedOptions[0] && $('stepModelSel').value ? $('stepModelSel').selectedOptions[0].textContent.replace(/（.*$/, '') : '分步折叠') + ' 折痕';
-    doc.name = doc.name || name;
-    S.stepKindLink = true;
+    if (!v.state().creases.length) { toast('还没有折痕，先折几下吧', true); return; }
+    if (S.editorTouched && !linkedDesign() && !window.confirm('载入当前步骤的折痕会替换设计中的改动。要继续吗？')) return;
+    if (!linkedDesign()) loadDoc(v.getCreasePattern(), { foldPercent: 0.9, stepSource: v.state() });
     switchMode('design');
-    loadDoc(doc, { foldPercent: 0.9 });
-    // 基线：送入后“每一步在折痕设计里对应的山/谷”，随后只把用户改过的写回去
-    S.stepKindBase = cpStageVotes(v, S.editor ? S.editor.doc.lines : doc.lines);
-    if ($('edWriteBack')) $('edWriteBack').hidden = false;
-    if (S.editor) S.stepKindBase = cpGeomMap(S.editor.doc.lines);   // 刚送进来：以此为新基线
-    toast('已送进折痕设计：用「改类型」改山/谷，改完点右上「写回分步折叠」');
+    toast('用「改类型」修改山谷，再点「写回分步折叠」确认改动');
   }
 
   function stepTo3D() {
@@ -847,7 +736,7 @@
     if (v.anim) v._finishAnim();
     // 只取到“当前这一步”为止：3D 显示的就是你在分步视图里正看着的那个状态
     var steps = v.getSteps().slice(0, v.getInfo().stepIndex);
-    if (!steps.length || !steps.some(function (st) { return st.op && st.op.type === 'fold'; })) { toast('还没有折痕，先折几下吧', true); return; }
+    if (!steps.length || !steps.some(function (st) { return st.op && (st.op.type === 'fold' || st.op.type === 'base'); })) { toast('还没有折痕，先折几下吧', true); return; }
     var doc = v.getCreasePattern();
     var name = ($('stepModelSel').selectedOptions[0] && $('stepModelSel').value ? $('stepModelSel').selectedOptions[0].textContent.replace(/（.*$/, '') : '分步折叠') + ' 折痕';
     doc.name = doc.name || name;
@@ -858,12 +747,18 @@
     switchMode('sim');
     if (!pm) { loadDoc(doc, { foldPercent: 0.9 }); return; }
     if ($('stFront') && $('stBack')) setColors($('stFront').value, $('stBack').value);
+    if (S.editorTouched && !S.poseModel) S.designDraft = S.doc;
     S.doc = cleanDoc(doc);
     S.presetId = null;
     S.mesh = pm.mesh;
     S.solver = pm;
     S.poseModel = pm;
+    S.poseSource = v.state();
+    clearTimeout(S.rebuildTimer);
+    setGrab(false);
+    syncPoseControls(true);
     S.fp = 0; S.settled = 0; S.fitPending = true; S.sleepT = 0;
+    pm.setFoldPercent(0);
     if (S.renderer) {
       S.renderer.setMesh(rendererMesh(pm.mesh, pm));
       S.renderer.fixedColors = false;         // 正/反面按纸片真实朝向着色，和平面视图同一套规则
@@ -894,24 +789,8 @@
             if (obj.sim) { S.sim = Object.assign({}, DEFAULT_SIM, obj.sim); renderSimParams(); }
           } else doc = CP.fromFOLD(obj, name);
         }
-        if (obj && obj.steps && obj.steps.length && S.stepView) {
-          // 带步骤的分步折叠工程：回到分步模式逐歩重放，改动不会丢
-          switchMode('step');
-          setTimeout(function () {
-            var model = {
-              id: 'imported-' + Date.now(), name: (doc.name || name).replace(/\s*折痕$/, '') || '导入的分步模型',
-              width: doc.width, height: doc.height, frontColor: '#e8553d', difficulty: 1,
-              description: '从文件导入的分步折叠（' + obj.steps.length + ' 步）', steps: obj.steps
-            };
-            var sel = $('stepModelSel');
-            var opt = document.createElement('option');
-            opt.value = model.id; opt.textContent = model.name; sel.appendChild(opt);
-            sel.value = model.id;
-            S.stepView.loadModel(model);
-            syncPaperSelect(model);          // 纸张选择器跟着模型的纸张走（正方形 / A4）
-            $('stepModelDesc').textContent = model.description;
-            toast('已导入分步模型：' + model.name + '（' + obj.steps.length + ' 步）');
-          }, 60);
+        if (obj && obj.app === 'origami-studio' && Array.isArray(obj.steps) && (obj.steps.length || obj.guides)) {
+          openStepProject(obj, (doc.name || name).replace(/\s*折痕$/, '') || '导入的分步模型');
           return;
         }
         if (S.mode === 'step') switchMode('sim');
@@ -928,7 +807,7 @@
       var cp = S.stepView.getCreasePattern();
       if (cp && cp.lines && cp.lines.length) {
         var sel = $('stepModelSel');
-        var nm = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/（.*$/, '').trim() : '分步折叠';
+        var nm = sel && sel.value && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/（.*$/, '').trim() : '分步折叠';
         cp.name = nm + ' 折痕';
         cp.description = '由分步折叠生成的折痕图';
         return cp;
@@ -939,6 +818,9 @@
 
   function doExport(kind) {
     var base = fileBase(), s = S.solver, doc = currentDoc();
+    if (S.mode === 'step' && ['fold3d', 'obj', 'stl'].includes(kind)) {
+      s = StepFold.buildPoseModel(S.stepView.getSteps().slice(0, S.stepView.pos), doc);
+    }
     switch (kind) {
       case 'svg': download(base + '.svg', CP.toSVG(doc), 'image/svg+xml'); break;
       case 'fold': download(base + '.fold', JSON.stringify(CP.toFOLD(doc), null, 1), 'application/json'); break;
@@ -949,8 +831,8 @@
         download(base + '-cp.png', dataURLtoBlob(c.toDataURL('image/png')));
         break;
       }
-      case 'fold3d': if (s) download(base + '-folded.fold', JSON.stringify(s.toFOLD(S.doc.name), null, 1), 'application/json'); break;
-      case 'obj': if (s) download(base + '.obj', s.toOBJ(S.doc.name), 'text/plain'); break;
+      case 'fold3d': if (s) download(base + '-folded.fold', JSON.stringify(s.toFOLD(doc.name), null, 1), 'application/json'); break;
+      case 'obj': if (s) download(base + '.obj', s.toOBJ(doc.name), 'text/plain'); break;
       case 'stl': if (s) download(base + '.stl', new Blob([s.toSTL()], { type: 'model/stl' })); break;
       case 'png': {
         if (S.mode === 'step' && S.stepView) { download(base + '-step.png', dataURLtoBlob(S.stepView.exportPNG())); break; }
@@ -959,28 +841,12 @@
         break;
       }
       case 'project': {
-        // 工程文件只描述「一个模型」：只要分步折叠里有步骤，就用它的折痕图 + 步骤 + 纸张尺寸，
-        // 这样无论在哪个模式导出，文件内容都一样。
-        var sv = S.stepView;
-        var svSteps = sv && sv.getSteps ? sv.getSteps() : [];
-        var out = { app: 'origami-studio', version: 1, doc: doc, front: S.front, back: S.back, sim: S.sim, target: S.target };
-        if (svSteps.length) {
-          var scp = sv.getCreasePattern ? sv.getCreasePattern() : null;
-          if (scp && scp.lines && scp.lines.length) {
-            var sel = $('stepModelSel');
-            scp.name = (sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/（.*$/, '').trim() : '分步折叠') + ' 折痕';
-            scp.description = '由分步折叠生成的折痕图';
-            out.doc = scp;
-          }
-          var sz = sv.state ? sv.state() : null;
-          if (sz) { out.width = sz.width; out.height = sz.height; }
-          out.steps = svSteps.map(function (st) { return { title: st.title, description: st.description, op: st.op }; });
-        }
+        var out = projectSnapshot();
         download(base + '.origami.json', JSON.stringify(out, null, 1), 'application/json');
         break;
       }
       case 'link': {
-        var url = location.href.split('#')[0] + '#cp=' + encodeShare(S.doc);
+        var url = location.href.split('#')[0] + '#cp=' + encodeShare(doc);
         history.replaceState(null, '', url);
         var done = function () { toast('分享链接已复制到剪贴板'); };
         if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(done, function () { prompt('复制下面的链接：', url); });
@@ -1017,7 +883,7 @@
       var inp = row.querySelector('input'), out = row.querySelector('output');
       inp.addEventListener('input', function () {
         S.sim[p.key] = +inp.value; out.textContent = inp.value;
-        if (S.solver && p.key !== 'speed') { var o = {}; o[p.key] = +inp.value; S.solver.setParams(o); }
+        if (S.solver && !S.poseModel && p.key !== 'speed') { var o = {}; o[p.key] = +inp.value; S.solver.setParams(o); }
         S.settled = 0;
         var pr = lsGet(LS.prefs, {}); pr.sim = S.sim; lsSet(LS.prefs, pr);
       });
@@ -1029,7 +895,14 @@
 
   // ------------------------------------------------------------------ events
   function bindUI() {
-    $$('.mode-tab').forEach(function (b) { b.addEventListener('click', function () { switchMode(b.dataset.mode); }); });
+    $$('.mode-tab').forEach(function (b) {
+      b.addEventListener('click', function () {
+        if (b.dataset.mode === 'design' && S.mode === 'step' && S.stepView && S.stepView.state().creases.length && !S.editorTouched) {
+          stepToDesign(); return;
+        }
+        switchMode(b.dataset.mode);
+      });
+    });
     $$('.ptab').forEach(function (b) {
       b.addEventListener('click', function () {
         $$('.ptab').forEach(function (x) { x.classList.toggle('active', x === b); });
@@ -1069,7 +942,7 @@
     $('swatches').addEventListener('click', function (e) { var b = e.target.closest('.sw'); if (b) setColors(b.dataset.f, b.dataset.b); });
     $('patternSel').addEventListener('change', function () { S.renderer.set({ pattern: +this.value }); });
     $('texChk').addEventListener('change', function () { S.renderer.set({ texture: this.checked }); });
-    $('simDefaults').addEventListener('click', function () { S.sim = Object.assign({}, DEFAULT_SIM); renderSimParams(); if (S.solver) S.solver.setParams(S.sim); S.settled = 0; toast('仿真参数已恢复默认'); });
+    $('simDefaults').addEventListener('click', function () { S.sim = Object.assign({}, DEFAULT_SIM); renderSimParams(); if (S.solver && !S.poseModel) S.solver.setParams(S.sim); S.settled = 0; toast('仿真参数已恢复默认'); });
     $('autoFit').addEventListener('change', function () { S.autoFit = this.checked; });
     $('collisionChk').addEventListener('change', function () {
       S.collisionPref = this.checked;
@@ -1194,30 +1067,30 @@
         $('baseMenu').hidden = true;
         var base = StepModels.getBase(b.getAttribute('data-base'));
         if (!base || !S.stepView) return;
-        if (S.stepView.insertBase(base)) { renderStepList(); if (S.syncStepEditor) S.syncStepEditor(); }
+        stopAuto();
+        if (S.stepView.insertBase(base)) {
+          $('stepModelSel').value = ''; $('stepModelDesc').textContent = base.name;
+          syncPaperSelect(S.stepView.state());
+        }
       });
       document.addEventListener('click', function () { if ($('baseMenu')) $('baseMenu').hidden = true; });
     }
     if ($('edWriteBack')) $('edWriteBack').addEventListener('click', writeBackToSteps);
     if ($('edToStep')) $('edToStep').addEventListener('click', function () {
-      if (!S.editor || !S.stepView) return;
+      if (!S.editor || !ensureStepView()) return;
       var doc = S.editor.getDoc ? S.editor.getDoc() : S.editor.doc;
-      if (!doc || !doc.lines || !doc.lines.length) { toast('折痕设计里还没有折痕', true); return; }
+      if (!doc.lines.some(function (l) { return l.type === 'M' || l.type === 'V'; })) { toast('请先画一条山折或谷折', true); return; }
+      var st = S.stepView.state();
+      if (Math.abs(st.width - doc.width) > 1e-6 || Math.abs(st.height - doc.height) > 1e-6) {
+        if ((S.stepView.steps.length || st.creases.length) && !confirm('纸张尺寸不同，载入参考折痕将清空当前步骤。要继续吗？')) return;
+        S.stepView.reset(doc.width, doc.height);
+        $('stepModelSel').value = ''; $('stepModelDesc').textContent = '';
+        syncPaperSelect(doc);
+      }
       switchMode('step');
-      setTimeout(function () {
-        if (!S.stepView) return;
-        // 纸张尺寸跟着折痕图走
-        var st = S.stepView.state();
-        if (Math.abs(st.width - doc.width) > 1e-6 || Math.abs(st.height - doc.height) > 1e-6) {
-          S.stepView.reset(doc.width, doc.height);
-          renderStepList();
-        }
-        var n = S.stepView.setGuideCreases(doc);
-        renderStepList();
-        if (S.stepView.setTool) S.stepView.setTool('foldcrease');
-        $$('#stepToolGroup .tbtn').forEach(function (x) { x.classList.toggle('active', x.dataset.stool === 'foldcrease'); });
-        toast(n ? ('已载入 ' + n + ' 条参考折痕：用「点折痕折」一条条点着折') : '折痕已在纸上，直接用「点折痕折」');
-      }, 260);
+      var n = S.stepView.setGuideCreases(doc);
+      document.querySelector('#stepToolGroup [data-stool="foldcrease"]').click();
+      toast(n ? ('已载入 ' + n + ' 条参考折痕：靠近折痕预览折向') : '折痕已在纸上，直接用「点折痕折」');
     });
     $('st3DAngle').addEventListener('input', function () {
       if (!S.stepView) return;
@@ -1256,7 +1129,8 @@
       var v = S.stepView; if (!v) return;
       stopAuto();
       if (!this.value) { var sp = PAPER[paperKind()]; v.reset(sp.w, sp.h); $('stepModelDesc').textContent = ''; renderStepList(); return; }
-      var m = StepModels.get(this.value);
+      var m = this.selectedOptions[0].stepModel || StepModels.get(this.value);
+      if (!m) return;
       v.loadModel(m);
       syncPaperSelect(m);
       if (m.frontColor) { $('stFront').value = m.frontColor; v.setPaperColors(m.frontColor, $('stBack').value); }
@@ -1270,7 +1144,8 @@
       var isFold = !!(st && st.op && st.op.type === 'fold');
       $('stEditRow').hidden = !isFold;
       $('stEditHint').hidden = isFold;
-      $('stEditWhich').textContent = st ? '（第 ' + (i + 1) + ' 步' + (isFold ? ' · 折叠' : ' · ' + (st.op.type === 'flip' ? '翻面' : st.op.type === 'rotate' ? '旋转' : '其他')) + '）' : '';
+      var labels = { base: '基本型', flip: '翻面', rotate: '旋转', crease: '压痕', unfold: '打开上一折', unfoldAll: '展开复原', unfoldLayer: '打开某层' };
+      $('stEditWhich').textContent = st ? '（第 ' + (i + 1) + ' 步 · ' + (isFold ? (st.op.kind === 'mountain' ? '山折' : '谷折') : labels[st.op.type] || '其他') + '）' : '';
       if (isFold) {
         var ang = st.op.angle !== undefined ? st.op.angle : 180;
         $('stStepAngle').value = ang;
@@ -1294,7 +1169,21 @@
     $('stPrev').addEventListener('click', function () { stopAuto(); if (S.stepView) S.stepView.prev(); });
     $('stNext').addEventListener('click', function () { stopAuto(); if (S.stepView) S.stepView.next(); });
     $('stAuto').addEventListener('click', function () { if (S.autoTimer) stopAuto(); else startAuto(); });
-    $('stSteps').addEventListener('click', function (e) { var li = e.target.closest('li[data-i]'); if (li && S.stepView && S.stepView.gotoStep) { stopAuto(); S.stepView.gotoStep(+li.dataset.i); } });
+    function seekStep(pos) {
+      stopAuto(); S.stepView.gotoStep(pos, true);
+      $('stStatus').textContent = pos ? '第 ' + pos + ' 步：' + S.stepView.steps[pos - 1].title : '起点 · 尚未折叠';
+    }
+    $('stSeek').addEventListener('input', function () { seekStep(+this.value); });
+    $('stFirst').addEventListener('click', function () { seekStep(0); });
+    $('stLast').addEventListener('click', function () { seekStep(S.stepView.steps.length); });
+    $('stSteps').addEventListener('click', function (e) {
+      var li = e.target.closest('li[data-i]'); if (li) seekStep(+li.dataset.i + 1);
+    });
+    $('stSteps').addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault(); var pos = +e.target.dataset.i + 1;
+      seekStep(pos); $('stSteps').children[pos - 1].focus();
+    });
     $('stFront').addEventListener('input', function () { if (S.stepView) S.stepView.setPaperColors(this.value, $('stBack').value); });
     $('stBack').addEventListener('input', function () { if (S.stepView) S.stepView.setPaperColors($('stFront').value, this.value); });
 
@@ -1328,8 +1217,18 @@
     if (S.editor && S.editor.fit) S.editor.fit();
     toast('已新建 ' + (+w.toFixed(3)) + ' × ' + (+h.toFixed(3)) + ' 纸张');
   }
-  function resetSim() { if (!S.solver) return; S.solver.reset(); S.fp = 0; S.settled = 0; S.fitPending = true; S.renderer.updatePositions(S.solver.positions); }
+  function resetSim() { if (!S.solver) return; setTarget(0, true); S.solver.reset(); S.fp = 0; S.settled = 0; S.fitPending = true; S.renderer.updatePositions(S.solver.positions); }
+  function syncPoseControls(pose) {
+    $('foldRange').min = pose ? 0 : -100;
+    var ticks = $$('.fold-ticks span');
+    ticks[0].textContent = pose ? '0%' : '-100%（山谷反转）';
+    ticks[1].textContent = pose ? '50%' : '0';
+    ['togGrab', 'collisionChk', 'thicknessRange', 'simDefaults'].forEach(function (id) { $(id).disabled = pose; });
+    if (pose) $('collisionChk').checked = false;
+    $$('#simParams input').forEach(function (el, i) { el.disabled = pose && SIM_PARAMS[i].key !== 'speed'; });
+  }
   function setGrab(on) {
+    if (on && S.poseModel) { toast('分步回放请拖动折叠进度；自由拖拽仅用于折痕图仿真'); return; }
     S.grab = on; toggle('togGrab', on);
     S.renderer.grabEnabled = on;
     $('glCanvas').classList.toggle('grab', on);
@@ -1345,6 +1244,7 @@
   function closeHelp() { $('helpModal').hidden = true; }
 
   function onKey(e) {
+    if (e.defaultPrevented) return; // 画布已处理的撤销/重做不要再次执行。
     var tag = (e.target.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'select' || tag === 'textarea' || e.target.isContentEditable) return;
     if (!$('helpModal').hidden) { if (e.key === 'Escape') closeHelp(); return; }
@@ -1399,7 +1299,7 @@
     try {
       S.renderer = new PaperRenderer($('glCanvas'), {
         onDragNode: function (phase, node, p) {
-          if (!S.solver) return;
+          if (!S.solver || S.poseModel) return;
           if (phase === 'end') S.solver.setGrab(null); else S.solver.setGrab(node, p);
           S.settled = 0;
         }

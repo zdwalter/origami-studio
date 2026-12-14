@@ -258,61 +258,12 @@
   })();
 
   // ---------------------------------------------------------------- 基本型（可以插入到分步折叠里当前后继续折）
-  // 引擎只会“平折”，所以水雷基本型用两次对折得到同样的四层三角形（和 Delta 教程开头一样）。
   var bases = [
     {
       id: 'waterbomb', name: '水雷基本型（双三角）',
-      description: '真正的收拢结果：三角尖朝上、开口在下方，4 层、中间一条脊（正面是两片翻片）',
+      description: '沿两条谷折对角线和一条山折中线收拢。A4 只折上方正方形，下方保留纸条。',
       width: 1, height: 1,
-      // 用“折叠状态”直接给出（不是对折两次的近似）：正面两片翻片在中脊处相接，折痕就是中线和两条对角线
-      state: {
-        facets: [
-          // 正面两片翻片（右下角的四分之一张纸被中线分成两半，正好是三角的两半）
-          { poly: [[0.5, 1], [0, 1], [0.5, 0.5]], T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 3 },
-          { poly: [[1, 1], [0.5, 1], [0.5, 0.5]], T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 3 },
-          // 中间两层：整块四分之一张纸，转 180° / -90° 叠上去
-          { poly: [[0, 0], [1, 0], [0.5, 0.5]], T: { m: [-1, 0, 0, -1], t: [1, 1] }, layer: 1 },
-          { poly: [[0, 1], [0, 0], [0.5, 0.5]], T: { m: [0, -1, 1, 0], t: [0, 1] }, layer: 2 },
-          // 最后一层：再转 90°
-          { poly: [[1, 0], [1, 1], [0.5, 0.5]], T: { m: [0, 1, -1, 0], t: [1, 0] }, layer: 0 }
-        ],
-        // 山谷属性：两条对角线是谷折，中脊（竖中线）是山折（标准水雷基本型）
-        creases: [
-          { a: [0, 0], b: [1, 1], type: 'V', angle: 180 },
-          { a: [0, 1], b: [1, 0], type: 'V', angle: 180 },
-          { a: [0.5, 0], b: [0.5, 1], type: 'M', angle: 180 }
-        ],
-        steps: [{ title: '收拢成水雷基本型', description: '两条对角线 + 一条中线压痕后，撑开收拢：正面是两片翻片，中间是中脊。' }]
-      },
-      // 长方形纸（A4）：折痕是整张纸对角的 X + 纸高/2 的横山折；收拢后上半是两层三角、下半是纸条
-      stateRect: function (w, h) {
-        // 长方形纸（A4）：和用户给的折痕图一致 ——
-        //   折痕 = 上方正方形的两条对角线（谷）+ 正方形中间那条横线（山）
-        //   收拢 = 上方正方形收成四层的三角（尖朝上，中间竖线是折出来的边、不是折痕）+ 下半部分纸条
-        var s = Math.min(w, h);
-        var Fl = [[s / 2, s], [0, s], [s / 2, s / 2]];      // 正面左半片
-        var Fr = [[s, s], [s / 2, s], [s / 2, s / 2]];      // 正面右半片
-        var Qtop = [[0, 0], [s, 0], [s / 2, s / 2]];        // 上方整块（转了 180°）
-        var Qleft = [[0, s], [0, 0], [s / 2, s / 2]];       // 左边整块（转 -90°）
-        var Qright = [[s, 0], [s, s], [s / 2, s / 2]];      // 右边整块（转 +90°）
-        var strip = [[0, s], [w, s], [w, h], [0, h]];       // 下半部分纸条
-        return {
-          facets: [
-            { poly: Fl, T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 3 },
-            { poly: Fr, T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 3 },
-            { poly: Qtop, T: { m: [-1, 0, 0, -1], t: [s, s] }, layer: 1 },
-            { poly: Qleft, T: { m: [0, -1, 1, 0], t: [0, s] }, layer: 2 },
-            { poly: Qright, T: { m: [0, 1, -1, 0], t: [s, 0] }, layer: 0 },
-            { poly: strip, T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 0 }
-          ],
-          creases: [
-            { a: [0, 0], b: [s, s], type: 'V', angle: 180 },            // 正方形对角线 谷折
-            { a: [s, 0], b: [0, s], type: 'V', angle: 180 },            // 另一条对角线 谷折
-            { a: [0, s / 2], b: [s, s / 2], type: 'M', angle: 180 }     // 正方形中间那条横线 山折
-          ],
-          steps: [{ title: '收拢成水雷基本型（长方形）', description: '正方形部分两条对角线（谷）+ 中间横线（山）收成四层三角，下半部分留下当纸条。' }]
-        };
-      }
+      steps: [{ title: '收拢成水雷基本型', description: '两侧向内合拢，压平成为四层三角。', op: { type: 'base', id: 'waterbomb' } }]
     },
     {
       id: 'squarebase', name: '正方基本型（四层正方形）',
@@ -328,16 +279,10 @@
       ]
     }
   ];
-  function baseStepCount(b) { return (b.steps || (b.state && b.state.steps) || []).length; }
-  function basesList() { return bases.map(function (b) { return { id: b.id, name: b.name, description: b.description, steps: baseStepCount(b), width: b.width, height: b.height }; }); }
+  function basesList() { return bases.map(function (b) { return { id: b.id, name: b.name, description: b.description, steps: b.steps.length, width: b.width, height: b.height }; }); }
   function getBase(id) {
-    for (var i = 0; i < bases.length; i++) {
-      if (bases[i].id !== id) continue;
-      var b = bases[i], copy = JSON.parse(JSON.stringify(b));
-      if (b.stateRect) copy.stateRect = b.stateRect;      // 函数不能被 JSON 克隆，这里补回来
-      return copy;
-    }
-    return null;
+    var base = bases.find(function (b) { return b.id === id; });
+    return base ? JSON.parse(JSON.stringify(base)) : null;
   }
 
   function list() { return models.map(function (m) { return { id: m.id, name: m.name, difficulty: m.difficulty, description: m.description, steps: m.steps.length }; }); }

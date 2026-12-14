@@ -165,7 +165,7 @@
             <button class="tbtn" data-stool="p2p" title="点对点：把一个点折到另一个点上"><svg viewBox="0 0 24 24"><circle cx="5" cy="19" r="2"/><circle cx="19" cy="5" r="2"/><path d="M7 17 17 7" stroke-dasharray="2 2"/></svg><span>点到点</span></button>
             <button class="tbtn" data-stool="e2e" title="边对边：把一条边折到另一条边上（角平分）"><svg viewBox="0 0 24 24"><path d="M4 20h16 M4 20 16 4 M4 20l16-8" /></svg><span>边到边</span></button>
             <button class="tbtn" data-stool="linefold" title="点到对称线：先点要折的那一层上的一个点，再点作为对称轴的折痕或纸边，这一层就沿它翻过去"><svg viewBox="0 0 24 24"><path d="M4 20 20 4" stroke-dasharray="3 2"/><circle cx="7" cy="9" r="2"/><circle cx="15" cy="17" r="2" fill="none"/><path d="M8.5 10.5 13.5 15.5" stroke-dasharray="2 2"/></svg><span>点到对称线</span></button>
-            <button class="tbtn" data-stool="foldcrease" title="点折痕折一步：点纸上的折痕就沿它折一步（点在哪一侧，那一侧翻过去；山/谷用上方按钮切换）"><svg viewBox="0 0 24 24"><path d="M4 19 20 5" stroke-dasharray="3 2"/><path d="M13 5h7v7" /><path d="M13 12 20 5"/></svg><span>点折痕折</span></button>
+            <button class="tbtn" data-stool="foldcrease" title="点折痕折：靠近折痕预览翻动一侧，红色山折、蓝色谷折；按住 Shift 反向"><svg viewBox="0 0 24 24"><path d="M4 19 20 5" stroke-dasharray="3 2"/><path d="M13 5h7v7" /><path d="M13 12 20 5"/></svg><span>点折痕折</span></button>
             <button class="tbtn" data-stool="pan" title="平移视图"><svg viewBox="0 0 24 24"><path d="M12 3v18 M3 12h18"/></svg><span>平移</span></button>
           </div>
           <div class="tsep"></div>
@@ -217,7 +217,7 @@
             <button class="btn sm" id="stBase" title="插入一个基本型（水雷基本型/正方基本型），之后可以在它上面继续折">插入基本型 ▾</button>
             <div class="menu" id="baseMenu" hidden></div>
           </div>
-          <button class="btn ghost sm" id="stToDesign" title="把当前折痕图送进「折痕设计」，在那里点折痕改山/谷，分步折叠里对应那一步会自动改向并重折">折痕 → 折痕设计</button>
+          <button class="btn ghost sm" id="stToDesign" title="把当前折痕图送进折痕设计，修改山谷后点「写回分步折叠」确认重折">折痕 → 折痕设计</button>
         </div>
         <div class="step-canvas-wrap"><canvas id="stepCanvas" tabindex="0"></canvas><div class="hint" id="stStatus">先从左侧「教学」选一个教程，或在纸上拖一条折线自己折</div></div>
       </div>
@@ -251,6 +251,11 @@
             <button class="btn sm" id="stPrev" title="上一步 (←)">◀ 上一步</button>
             <span id="stStepNo">0 / 0</span>
             <button class="btn sm primary" id="stNext" title="下一步 (→)">下一步 ▶</button>
+          </div>
+          <div id="stTimeline" hidden>
+            <button class="btn ghost sm" id="stFirst" title="回到第 0 步">起点</button>
+            <input type="range" id="stSeek" min="0" max="1" step="1" value="0" aria-label="折叠步骤" />
+            <button class="btn ghost sm" id="stLast" title="跳到最后一步">成品</button>
           </div>
           <button class="btn sm ghost full" id="stAuto">▶ 自动演示</button>
           <button class="btn primary full" id="stDone3D" title="折好以后进 3D 仿真看成品">✔ 折好了 → 进入 3D 仿真</button>
@@ -344,9 +349,12 @@
           <h4>三种模式</h4>
           <p><b>3D 仿真</b>：选择左侧图案（或导入 SVG/FOLD 折痕图），拖动底部“折叠程度”滑块，基于杆-铰链（bar &amp; hinge）动力学模型实时计算纸张形态。负值会将山折与谷折互换。</p>
           <p><b>自碰撞</b>：默认开启，纸张层与层之间会互相顶住、不会穿过彼此；“纸张厚度”滑块控制层间距。想看纸被“顶开”的样子可以关掉它。</p>
-          <p><b>分步折叠</b>：多条折痕可以分先后（例如三折页先折一道再折另一道），拖动滑块时会按顺序逐道折完，纸片不会同时往同一处扫过去。</p>
+          <p><b>步骤回看</b>：拖动右侧进度条，或点「起点」「成品」直接跳转。点击列表第 N 步显示这一步完成后的纸张。</p>
           <p><b>折痕设计</b>：在 2D 折痕图编辑器中绘制山折（红）、谷折（蓝）、平面线、自由铰链、剪切线，右侧实时 3D 预览；编辑器会检查每个内部顶点是否满足平折条件。</p>
           <p><b>分步折叠</b>：像折真纸一样一步步折：画折线、点到点、边到边，可翻面/旋转，跟随教程完成纸飞机、纸船等作品，并可把折痕发送到 3D 仿真。</p>
+          <p><b>水雷基本型</b>：选 A4 后点「插入基本型 → 水雷基本型」。仅上方正方形收拢，横山折穿过两条谷折对角线的交点。进入 3D 后可以拖动查看整个收拢过程。</p>
+          <p><b>点折痕折</b>：靠近可见折痕预览翻动一侧与落点。红色为山折，蓝色为谷折，按住 <kbd>Shift</kbd> 反向。翻到背面时折向随之反转。</p>
+          <p><b>写回分步折叠</b>：用「折痕 → 折痕设计」送图，在「改类型」中修改山谷，确认写回时同一步产生的折痕整体反向。基本型内的固定折痕以及新画的线不会改动已有步骤。</p>
           <p><b>修改这一步</b>：折到某一步（或在右侧「步骤」里点它）后，下方「修改这一步」可以调这一折的<b>折角</b>（0–180°，也可用「折平 180° / 垂直 90° / 浅折 60°」快捷按钮）。折角会写进这一步和它的折痕（`foldAngle`），并影响 3D 展开展示与发送到 3D 的折叠树；步骤列表里带折角的步骤会显示角度徽标。</p>
           <p><b>选纸</b>：分步折叠工具栏「纸张」可选<b>正方形 1:1</b> 或 <b>A4（1:√2）</b>，换纸会按所选尺寸新建一张纸；载入教程时会自动切到该教程用的纸（滑翔机是 A4 比例）。折痕设计里也有「新建正方形纸 / 新建 A4 比例纸 / 自定义比例」。</p>
           <p><b>3D 展开展示</b>：折完的作品（如纸飞机、滑翔机）点工具栏「3D 展开展示」，会把折好的成品按三维姿态展开（机翼张开、机身撑起），可以拖动旋转看各个角度；再点一次回到平面。</p>

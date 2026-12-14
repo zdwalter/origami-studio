@@ -233,7 +233,8 @@ function creases(doc) { return doc.lines.filter(function (l) { return l.type !==
   await page.evaluate(function () {
     ed.setDoc({ width: 1, height: 1, lines: [
       { a: [0, 0], b: [1, 1], type: 'V' }, { a: [1, 0], b: [0, 1], type: 'V' }, { a: [0, 0.5], b: [1, 0.5], type: 'M' },
-      { a: [0, 0.25], b: [0.25, 0.25], type: 'M' }] }, { resetHistory: true });
+      // T 形接头不适用平折判定；用穿过对角线的整条横线构造两个不满足条件的四度顶点。
+      { a: [0, 0.25], b: [1, 0.25], type: 'M' }] }, { resetHistory: true });
     ed.setValidation(CP.validate(ed.getDoc()));
     ed.setShowLabels(true);
   });

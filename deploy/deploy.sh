@@ -9,7 +9,7 @@
 # 可选：
 #   DEPLOY_HOST / DEPLOY_ROOT / DEPLOY_SUBDIR
 #   DRY_RUN=1        只演练，不写远端
-#   SKIP_PORTAL=1    只传游戏，不改门户首页
+#   SKIP_PORTAL=1    只传游戏，不改门户首页及封面
 #   DEPLOY_SSH_OPTS  额外 ssh 参数
 # ============================================================
 set -euo pipefail
@@ -54,6 +54,9 @@ say "上传游戏文件（--delete 保证与本地一致）"
 rsync -rltz --delete $RSYNC_EXTRA -e "$SSH_CMD" --no-p --no-o --no-g \
   --exclude '.DS_Store' \
   --exclude '.git' \
+  --exclude '.gitignore' \
+  --exclude '.gh_known_hosts' \
+  --exclude '/version.json' \
   --exclude 'deploy/' \
   --exclude 'tests/' \
   --exclude 'tools/' \
@@ -75,8 +78,10 @@ if [ "$DRY" != "1" ]; then
 fi
 
 # ---------- 3. 上传封面 ----------
-say "上传封面 assets/$COVER"
-rsync -rltz $RSYNC_EXTRA -e "$SSH_CMD" --no-p --no-o --no-g "$HERE/$COVER" "$DEPLOY_HOST:$DEPLOY_ROOT/assets/$COVER"
+if [ "$SKIP_PORTAL" != "1" ]; then
+  say "上传封面 assets/$COVER"
+  rsync -rltz $RSYNC_EXTRA -e "$SSH_CMD" --no-p --no-o --no-g "$HERE/$COVER" "$DEPLOY_HOST:$DEPLOY_ROOT/assets/$COVER"
+fi
 
 # ---------- 4. 更新门户首页 ----------
 if [ "$SKIP_PORTAL" != "1" ]; then
@@ -102,9 +107,12 @@ fi
 # ---------- 5. 权限兜底 ----------
 if [ "$DRY" != "1" ]; then
   say "修正远端权限（nginx 需要可读）"
-  $SSH_CMD "$DEPLOY_HOST" "chown -R www-data:www-data '$DEPLOY_ROOT/$SUBDIR' '$DEPLOY_ROOT/assets/$COVER' && \
+  $SSH_CMD "$DEPLOY_HOST" "chown -R www-data:www-data '$DEPLOY_ROOT/$SUBDIR' && \
     find '$DEPLOY_ROOT/$SUBDIR' -type d -exec chmod 755 {} + && \
-    find '$DEPLOY_ROOT/$SUBDIR' -type f -exec chmod 644 {} + && chmod 644 '$DEPLOY_ROOT/assets/$COVER'"
+    find '$DEPLOY_ROOT/$SUBDIR' -type f -exec chmod 644 {} +"
+  if [ "$SKIP_PORTAL" != "1" ]; then
+    $SSH_CMD "$DEPLOY_HOST" "chown www-data:www-data '$DEPLOY_ROOT/assets/$COVER' && chmod 644 '$DEPLOY_ROOT/assets/$COVER'"
+  fi
 fi
 
 # ---------- 6. 自检 ----------
@@ -119,12 +127,16 @@ if [ "$DRY" != "1" ]; then
   check "$BASE/$SUBDIR/index.html"
   check "$BASE/$SUBDIR/css/app.css"
   for f in "$SRC"/js/*.js; do check "$BASE/$SUBDIR/js/$(basename "$f")"; done
-  check "$BASE/assets/$COVER"
   check "$BASE/$SUBDIR/dist/origami-studio.html"
+  if [ "$SKIP_PORTAL" = "1" ]; then
+    say "部署完成：$BASE/$SUBDIR/index.html"
+    exit 0
+  fi
+  check "$BASE/assets/$COVER"
 
   printf '  %-70s ' "门户首页卡片 + 在架数量"
   PORTAL=$(curl -s -m 30 "$BASE/")
-  if printf '%s' "$PORTAL" | grep -q '纸境' && printf '%s' "$PORTAL" | grep -q 'id="gameCount">14<'; then
+  if [[ "$PORTAL" == *'纸境'* && "$PORTAL" =~ id=\"gameCount\"\>[1-9][0-9]*\< ]]; then
     echo 'OK'
   else
     echo '未确认，请检查'

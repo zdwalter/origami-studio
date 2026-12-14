@@ -210,7 +210,7 @@
     var s = clone(state);
     // 这一折的折角（默认 180° = 折平）与折叠序号：写进折痕里，3D 仿真可以按顺序折
     s.pendingAngle = (op.angle !== undefined && op.angle !== null) ? op.angle : 180;
-    s.foldCount = (s.foldCount || 0) + 1;
+    s.foldCount = op.stage || (s.foldCount || 0) + 1;
     // 记住折叠前的几何，供“折一下再打开（留折痕）”和“打开”使用
     s.snaps = (state.snaps || []).concat([state.facets.map(function (f) {
       return { id: f.id, poly: f.poly.map(function (q) { return q.slice(); }), T: cloneT(f.T), layer: f.layer };
@@ -411,7 +411,7 @@
       var f0 = state.facets[0], inv0 = invert(f0.T);
       paperLine = [apply(inv0, a), apply(inv0, b)]; paperSide = apply(inv0, sidePt);
     }
-    s.ops = (state.ops || []).concat([{ type: 'fold', a: op.a, b: op.b, side: op.side, kind: op.kind, scope: op.scope,
+    s.ops = (state.ops || []).concat([{ type: 'fold', a: op.a, b: op.b, side: op.side, kind: op.kind, scope: op.scope, stage: s.foldCount, angle: op.angle,
       movedCens: movedCens, movedPolys: movedPolys, paperLine: paperLine, paperSide: paperSide,
       paperSideSign: Math.sign(OG.orient(paperLine[0], paperLine[1], paperSide)) || 1 }]);
     return { state: s, moved: moved, creases: creases };
@@ -422,6 +422,8 @@
     var r = fold(state, op);
     if (r.error) return r;
     var s = r.state;
+    // 压痕不是仍折着的一层；回放时也要保留“压完即打开”的语义。
+    s.ops[s.ops.length - 1] = Object.assign({}, op, { type: 'crease' });
     // 折完马上打开：这条折痕在成品里是 0°（只是压了痕，没有折起来）
     s.creases = s.creases.map(function (c) {
       if (c.angle === 180 && r.creases.some(function (rc) {
@@ -440,7 +442,7 @@
     var ops = state.ops || [];
     // 找到最后一次「折」（翻面/旋转不影响），把它去掉后重放，几何就回到折之前
     var idx = -1;
-    for (var i = ops.length - 1; i >= 0; i--) if (ops[i].type === 'fold') { idx = i; break; }
+    for (var i = ops.length - 1; i >= 0; i--) if (ops[i].type === 'fold' || ops[i].type === 'base') { idx = i; break; }
     if (idx < 0) {
       if (state.snaps && state.snaps.length) {           // 兼容没有 ops 历史的老数据
         var s0 = clone(state);
@@ -450,24 +452,8 @@
       }
       return { error: '已经没有可以打开的折了' };
     }
-    var kept = ops.slice(0, idx).concat(ops.slice(idx + 1));
-    var full = replayOps(state.width, state.height, ops);      // 全部折痕（含被打开的这一折）
-    var geo = replayOps(state.width, state.height, kept);      // 几何：不含这一折
-    if (full.error || geo.error) return { error: (full.error || geo.error) };
-    var st = geo.state;
-    // 「折了再展开」要留下折痕：把被打开那一折产生的折痕记下来，之后一直带着
-    var keptKeys = {};
-    geo.state.creases.forEach(function (c) { keptKeys[lineKey(c)] = 1; });
-    var reopened = full.state.creases.filter(function (c) { return !keptKeys[lineKey(c)]; })
-      .map(function (c) { return { a: c.a.slice(), b: c.b.slice(), type: c.type, angle: 0, stage: c.stage, foldAngle: c.foldAngle }; });
-    var old = (state.undoneCreases || []).map(function (c) {
-      var ok = !geo.state.creases.some(function (k) { return lineKey(k) === lineKey(c); });
-      return ok ? JSON.parse(JSON.stringify(c)) : null;
-    }).filter(Boolean);
-    st.creases = st.creases.concat(reopened, old);
-    st.undoneCreases = old.concat(reopened);
-    st.ops = kept;
-    return { state: st };
+    if (ops[idx].type === 'base') return unfoldAll(state);
+    return removeFold(state, idx);
   }
 
   /** 去掉 ops 里第 idx 个折，几何回到折之前，折痕保留（内部用） */
@@ -475,21 +461,16 @@
     var ops = state.ops || [];
     if (idx < 0 || idx >= ops.length) return { error: '找不到这一折' };
     var kept = ops.slice(0, idx).concat(ops.slice(idx + 1));
-    var full = replayOps(state.width, state.height, ops);
-    var geo = replayOps(state.width, state.height, kept);
-    if (full.error || geo.error) return { error: (full.error || geo.error) };
+    // 被删步骤之前的操作仍处于原坐标系，不要在多层纸上重新猜侧点。
+    var geo = replayOps(state.width, state.height, kept, idx);
+    if (geo.error) return { error: geo.error };
     var st = geo.state;
     var keptKeys = {};
     st.creases.forEach(function (c) { keptKeys[lineKey(c)] = 1; });
-    var reopened = full.state.creases.filter(function (c) { return !keptKeys[lineKey(c)]; })
+    var reopened = state.creases.filter(function (c) { return !keptKeys[lineKey(c)]; })
       .map(function (c) { return { a: c.a.slice(), b: c.b.slice(), type: c.type, angle: 0, stage: c.stage, foldAngle: c.foldAngle }; });
-    var old = (state.undoneCreases || []).map(function (c) {
-      var ok = !st.creases.some(function (k) { return lineKey(k) === lineKey(c); });
-      return ok ? JSON.parse(JSON.stringify(c)) : null;
-    }).filter(Boolean);
-    st.creases = st.creases.concat(reopened, old);
-    st.undoneCreases = old.concat(reopened);
-    st.ops = kept;
+    st.creases = st.creases.concat(reopened);
+    st.undoneCreases = reopened;
     st.unfoldedIdx = idx;
     return { state: st, foldNo: idx + 1 };
   }
@@ -567,13 +548,8 @@
       });
       s2.snaps = state.snaps.slice(0, -1);
       s2.ops = ops.slice(0, idx).concat(ops.slice(idx + 1));
-      // 这一折的折痕留在纸上（angle 归 0）
-      var keepKeys = {};
-      s2.creases.forEach(function (c) { keepKeys[lineKey(c)] = 1; });
-      var reopenedC = state.creases.filter(function (c) { return !keepKeys[lineKey(c)]; }).map(function (c) {
-        return { a: c.a.slice(), b: c.b.slice(), type: c.type, angle: 0, stage: c.stage, foldAngle: c.foldAngle };
-      });
-      s2.creases = s2.creases.concat(reopenedC);
+      var reopenedC = s2.creases.filter(function (c) { return c.stage === ops[idx].stage; });
+      reopenedC.forEach(function (c) { c.angle = 0; });
       s2.undoneCreases = (state.undoneCreases || []).concat(reopenedC);
       return { state: s2, foldNo: idx + 1, layerFromTop: Math.min(nth, stack.length), layerCount: stack.length, exact: true };
     }
@@ -586,18 +562,15 @@
   }
 
   function lineKey(c) {
-    var A = c.a, B = c.b;
-    var ang = ((Math.atan2(B[1] - A[1], B[0] - A[0]) * 180 / Math.PI) % 180 + 180) % 180;
-    var L = Math.sqrt((B[0] - A[0]) * (B[0] - A[0]) + (B[1] - A[1]) * (B[1] - A[1])) || 1;
-    var nx = -(B[1] - A[1]) / L, ny = (B[0] - A[0]) / L;
-    return ang.toFixed(1) + '|' + (nx * A[0] + ny * A[1]).toFixed(4);
+    function point(p) { return Math.round(p[0] * 1e7) + ',' + Math.round(p[1] * 1e7); }
+    return [point(c.a), point(c.b)].sort().join('|');
   }
   /** 按 op 列表从头重放（内部用） */
-  function replayOps(width, height, ops) {
+  function replayOps(width, height, ops, remapFrom) {
     var st = create({ width: width, height: height });
     for (var i = 0; i < ops.length; i++) {
       var op = ops[i];
-      if (op.type === 'fold' && op.paperLine) {
+      if (i >= remapFrom && op.type === 'fold' && op.paperLine) {
         // 用纸面坐标重新定位折线：删掉/跳过别的折、翻面或旋转之后仍然成立。
         // 折线端点常常画到纸外面，所以沿折线取多个采样点定位“这条线落在哪一层”，
         // 再正反两个侧向都试一遍，取能折成功的那个。
@@ -618,7 +591,7 @@
           var signs = want >= 0 ? [1, -1] : [-1, 1];
           for (var si = 0; si < signs.length && !done; si++) {
             var off = 1e-3 * LL, side = [mx + nx * off * signs[si], my + ny * off * signs[si]];
-            var trial = applyOp(st, { type: 'fold', a: pa2, b: pb2, side: side, kind: op.kind, scope: op.scope });
+            var trial = applyOp(st, { type: 'fold', a: pa2, b: pb2, side: side, kind: op.kind, scope: op.scope, angle: op.angle, stage: op.stage });
             if (!trial.error) { st = trial.state; done = true; }
           }
         }
@@ -644,6 +617,7 @@
 
   function flip(state) {
     var s = clone(state), c = bounds(s).center, M = mirrorX(c[0]);
+    s.ops.push({ type: 'flip' });
     s.snaps = [];                    // 折叠平面一变，快照就失效
     s.facets.forEach(function (f) { f.T = compose(M, f.T); f.layer = -f.layer; });
     compactLayers(s);
@@ -651,12 +625,63 @@
   }
   function rotate(state, deg) {
     var s = clone(state), R = rotation(deg, bounds(s).center);
+    s.ops.push({ type: 'rotate', deg: deg });
     s.snaps = [];
     s.facets.forEach(function (f) { f.T = compose(R, f.T); });
     return s;
   }
-  function applyOp(state, op) {
+  // 水雷型：以两条对角线交点为原点，半边长为单位。下方三角和纸条是同一片纸。
+  // 2D 取最终姿态，3D 使用同一套面片和连续转动的局部坐标轴，公共边始终重合。
+  function waterbomb(w, h, progress) {
+    var side = Math.min(w, h), r = side / 2, end = Math.max(w, h) / r - 1;
+    var square = Math.abs(w - h) < 1e-9;
+    // 正方形上山折竖直，A4 上山折横穿上方正方形中心；横放的长纸向右留纸条。
+    var turn = square || w > h;
+    function paper(p) { return turn ? [r + p[1] * r, r - p[0] * r] : [r + p[0] * r, r + p[1] * r]; }
+    var center = [r, r, 0], facets = [], frames = [];
+    var rotateSheet = turn ? m3rotAxis(center, [0, 0, 1], -90 * (square ? 1 - progress : 1)) : null;
+    function panel(points, layer, x, y) {
+      if (turn) { var tmp = x; x = y; y = tmp.map(function (v) { return -v; }); }
+      var z = OG3.cross(x, y);
+      var F = { R: [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]],
+                t: center.map(function (v, i) { return v - r * (x[i] + y[i]); }) };
+      if (turn) F = m3mul(rotateSheet, F);
+      var m = F.R;
+      facets.push({ id: facets.length, poly: points.map(paper), layer: layer,
+        T: { m: [m[0], m[3], m[1], m[4]], t: F.t.slice(0, 2) } });
+      frames.push(F);
+    }
+    var o = [0, 0], bl = [-1, 1], br = [1, 1], tl = [-1, -1], tr = [1, -1];
+    var a = Math.PI * progress, sin = progress === 1 ? 0 : Math.sin(a), cos = Math.cos(a);
+    panel(square ? [o, br, bl] : [o, br, [1, end], [-1, end], bl], 0, [1, 0, 0], [0, 1, 0]);
+    panel([o, tl, tr], 3, [1, 0, 0], [0, cos, -sin]);
+    // 每侧中点到中心、上下角的距离均为 r，由三个距离约束解出中点，再构造两片的正交基。
+    var k = Math.pow(Math.sin(a / 2), 2), u = (1 - k) / (1 + k), v = 1 - u, z = sin / (1 + k);
+    [-1, 1].forEach(function (d) {
+      var x = [u, d * v, d * z], mid = [d, 0];
+      panel([o, mid, [d, 1]], 1, x, [d * v, u, -z]);
+      panel([o, [d, -1], mid], 2, x, [-d * v, cos + v, z - sin]);
+    });
+    return { facets: facets, frames: frames, creases: [
+      { a: paper(tl), b: paper(br), type: 'V', angle: 180, stage: 1 },
+      { a: paper(tr), b: paper(bl), type: 'V', angle: 180, stage: 1 },
+      { a: paper([-1, 0]), b: paper([1, 0]), type: 'M', angle: 180, stage: 1 }
+    ] };
+  }
+  function insertWaterbomb(state, op) {
+    // 旧版工程只记录了 {type:'base'}，此前只有水雷型使用这种记录。
+    if (op.id && op.id !== 'waterbomb') return { error: '未知基本型' };
+    if (state.ops.length || state.facets.length !== 1) return { error: '请从整张平纸插入基本型' };
+    var b = waterbomb(state.width, state.height, 1), s = clone(state);
+    s.facets = b.facets; s.nextId = b.facets.length; s.foldCount = 1;
+    s.creases = b.creases; s.ops.push({ type: 'base', id: 'waterbomb' });
+    return { state: s, creases: b.creases };
+  }
+
+  function applyOp(state, op, stepNumber) {
     if (!op) return { error: '无效操作' };
+    if (stepNumber && (op.type === 'fold' || op.type === 'crease')) op = Object.assign({}, op, { stage: stepNumber });
+    if (op.type === 'base') return insertWaterbomb(state, op);
     if (op.type === 'flip') return { state: flip(state) };
     if (op.type === 'rotate') return { state: rotate(state, op.deg || 0) };
     if (op.type === 'crease') return crease(state, op);
@@ -717,7 +742,7 @@
       lines.push({
         a: c.a.slice(), b: c.b.slice(), type: c.type,
         angle: c.angle == null ? 180 : c.angle,
-        stage: c.stage || 1,                                  // 第几步折出来的（按顺序折要用）
+        stage: c.stage === undefined ? 1 : c.stage,            // 参考线为 0，不归到第 1 步
         foldAngle: c.foldAngle === undefined ? 180 : c.foldAngle  // 折这一下时用的折角
       });
     });
@@ -766,7 +791,7 @@
   /** 把二维变换 T 抬成三维变换（z=0 平放）：用来把姿态重新锚定到平面状态 */
   function m3fromT(T) {
     var m = T.m, t = T.t;
-    return { R: [m[0], m[2], 0, m[1], m[3], 0, 0, 0, 1], t: [t[0], t[1], 0] };
+    return { R: [m[0], m[2], 0, m[1], m[3], 0, 0, 0, det(T) < 0 ? -1 : 1], t: [t[0], t[1], 0] };
   }
   function threeDPose(steps, opts) {
     opts = opts || {};
@@ -780,7 +805,7 @@
         var ang = aIn[i] !== undefined ? aIn[i] : (op.angle !== undefined ? op.angle : (op.foldAngle !== undefined ? op.foldAngle : 180));
         if (op.type === 'fold') {
           var m360 = ((ang % 360) + 360) % 360;
-          if (Math.abs(m360 - 180) > 1e-9 && Math.abs(m360) > 1e-9) allFlat = false;
+          if (Math.abs(m360 - 180) > 1e-9) allFlat = false;
         }
         if (opts.ramp && opts.ramp[i] !== undefined && opts.ramp[i] !== 1) allFlat = false;
       });
@@ -839,7 +864,15 @@
         while (cur && !M[cur.id] && cur.parent !== undefined && seen++ < 64) cur = before.facets.filter(function (x) { return x.id === cur.parent; })[0];
         M[f.id] = (cur && M[cur.id]) ? M[cur.id] : m3ident();
       });
-      if (op.type === 'fold') {
+      if (op.type === 'base') {
+        var progress = ramp && ramp[i] !== undefined ? ramp[i] : 1;
+        var basePose = waterbomb(st.width, st.height, progress);
+        after.facets.forEach(function (f) { M[f.id] = basePose.frames[f.id]; });
+        if (TK) TK.forEach(function (t) {
+          var f = after.facets.find(function (face) { return insidePoly(t.cen, face.poly); });
+          if (f) t.M = M[f.id];
+        });
+      } else if (op.type === 'fold') {
         // 折角优先级：调用参数 → 这一步自己记录的 fold 角度 → 180°（完全折平）
         var ang = angles[i] !== undefined ? angles[i]
           : (op.angle !== undefined ? op.angle : (op.foldAngle !== undefined ? op.foldAngle : 180));
@@ -939,11 +972,8 @@
             if (TK) {
               var movedTk = [];
               TK.forEach(function (t) {
-                var T = planeTOf(before, t.cen);
-                if (!T) return;
-                var pcen = apply(T, t.cen);
-                var sd = OG.orient(op.a, op.b, pcen);
-                if (Math.abs(sd) > 1e-9 && Math.sign(sd) === Math.sign(OG.orient(op.a, op.b, op.side))) {
+                // 真正移动的面由 scope 决定；同侧被压住的纸片不能跟着一起转。
+                if (after.facets.some(function (f) { return movedIds.indexOf(f.id) >= 0 && insidePoly(t.cen, f.poly); })) {
                   t.M = m3mul(Rm, t.M); movedTk.push(t);
                 }
               });
@@ -964,6 +994,16 @@
         var Rr = m3rotAxis([c2[0], c2[1], 0], [0, 0, 1], (op.deg || 0) * (ramp && ramp[i] !== undefined ? ramp[i] : 1));
         after.facets.forEach(function (f) { M[f.id] = m3mul(Rr, M[f.id] || m3ident()); });
         if (TK) TK.forEach(function (t) { t.M = m3mul(Rr, t.M); });
+      } else if ((op.type === 'unfold' || op.type === 'unfoldAll') && before.ops.length === 1 && before.ops[0].type === 'base' && TK) {
+        var opened = ramp && ramp[i] !== undefined ? ramp[i] : 1;
+        if (opened > 0) {
+          var reverse = waterbomb(before.width, before.height, 1 - opened);
+          TK.forEach(function (t) {
+            var parent = reverse.facets.find(function (f) { return insidePoly(t.cen, f.poly); });
+            if (parent) t.M = reverse.frames[parent.id];
+          });
+        }
+        M[0] = m3ident();
       } else if (op.type === 'unfold' || op.type === 'unfoldLayer') {
         // 打开上一折：把那一折反向转回去。带 ramp 时按进度反着做，所以 3D 里能看到“折起来又展开”。
         var u = undoStack.pop();
@@ -1095,7 +1135,7 @@
     var timed = [];
     steps.forEach(function (st, i) {
       var t = st.op.type;
-      if (t === 'fold' || t === 'peelLayer' || t === 'flip' || t === 'unfold' || t === 'unfoldLayer' || t === 'unfoldAll' || (t === 'rotate' && st.op.deg)) timed.push(i);
+      if (t === 'base' || t === 'fold' || t === 'peelLayer' || t === 'flip' || t === 'unfold' || t === 'unfoldLayer' || t === 'unfoldAll' || (t === 'rotate' && st.op.deg)) timed.push(i);
     });
     var nT = Math.max(1, timed.length);
     var slot = {}; timed.forEach(function (i, k) { slot[i] = k; });
@@ -1116,15 +1156,6 @@
       var r = applyOp(flat, st.op);
       if (!r.error) flat = r.state;
       prefixStates.push(flat);
-    });
-    // Map final subdivisions to the current coarser material facets at each boundary.
-    var currentLayers = prefixStates.map(function (state) {
-      return flat.facets.map(function (f) {
-        var p = OG.polyCentroid(f.poly);
-        var parent = state.facets.filter(function (g) { return insidePoly(p, g.poly); })[0];
-        if (!parent) throw new Error('无法定位当前纸层');
-        return { layer: parent.layer, side: det(parent.T) < 0 ? -1 : 1 };
-      });
     });
     // 只有出现「展开」步骤时，最终状态才比中途“少片”，这时才需要用最细分那一步当拓扑
     var hasUnfold = steps.some(function (st) {
@@ -1224,6 +1255,23 @@
         for (var i = 0; i < n; i++) for (var q = 0; q < 3; q++) { var t = positions[i * 3 + q]; if (t < mn[q]) mn[q] = t; if (t > mx[q]) mx[q] = t; }
         return { min: mn, max: mx };
       },
+      toFOLD: function (name) {
+        var verts = [], edges = [], types = [], seen = new Map(), marks = new Map();
+        function key(a, b) { return Math.min(a, b) + ':' + Math.max(a, b); }
+        for (var i = 0; i < n; i++) verts.push(Array.from(positions.subarray(3 * i, 3 * i + 3)));
+        lineIdx.forEach(function (e) { marks.set(key(e[0], e[1]), e[2]); });
+        tris.forEach(function (tri) {
+          tri.forEach(function (a, j) {
+            var b = tri[(j + 1) % 3], k = key(a, b);
+            if (seen.has(k)) { types[seen.get(k)] = 'F'; return; }
+            seen.set(k, edges.length); edges.push([a, b]); types.push(marks.get(k) || 'B');
+          });
+        });
+        return { file_spec: 1.1, file_creator: 'Origami Studio', file_classes: ['singleModel'],
+          frame_title: name || 'model', frame_classes: ['foldedForm'], frame_attributes: ['3D'],
+          vertices_coords: verts, faces_vertices: tris.map(function (t) { return t.slice(); }),
+          edges_vertices: edges, edges_assignment: types };
+      },
       toOBJ: function (name) {
         var out = ['o ' + (name || 'origami')], i;
         for (i = 0; i < n; i++) out.push('v ' + positions[i * 3].toFixed(6) + ' ' + positions[i * 3 + 1].toFixed(6) + ' ' + positions[i * 3 + 2].toFixed(6));
@@ -1246,7 +1294,7 @@
   global.StepFold = {
     create: create, clone: clone, fold: fold, crease: crease, unfold: unfold, unfoldAll: unfoldAll, flip: flip, rotate: rotate, applyOp: applyOp, bounds: bounds, hitFacet: hitFacet,
     lineFromPoints: lineFromPoints, pointToPoint: pointToPoint, edgeToEdge: edgeToEdge,
-    visibleFaces: visibleFaces, outlineEdges: outlineEdges, snapPoints: snapPoints, totalArea: totalArea,
+    visibleFaces: visibleFaces, outlineEdges: outlineEdges, snapPoints: snapPoints, totalArea: totalArea, clipHalf: clipHalf,
     creasePattern: creasePattern, threeDPose: threeDPose, buildPoseModel: buildPoseModel, serialize: serialize, deserialize: deserialize,
     unfoldLayer: unfoldLayer, removeFold: removeFold, facetAt: facetAt, peelLayer: peelLayer,
     affine: { apply: apply, compose: compose, invert: invert, det: det, reflection: reflection }

@@ -39,23 +39,36 @@
   P.reset = function (w, h) {
     this.model = null;
     this.history = [SF.create({ width: w || 1, height: h || 1 })];
-    this.steps = []; this.meta = []; this.pos = 0;
+    this.steps = []; this.meta = []; this.pos = 0; this.guides = [];
+    this.show3d = false; this.angleOverride = null;
     this.anim = null; this.ui = { mode: 'idle' }; this.userView = false;
     this._fit(true); this._changed();
     this.onStatus(this._hint());
   };
+  // 先在临时历史上完整重放。导入或多步写回失败时，不动当前作品。
+  P._buildHistory = function (steps, width, height, guides) {
+    var state = SF.create({ width: width, height: height }), history = [state], meta = [];
+    guides = guides || [];
+    function restoreGuides(pos) {
+      guides.forEach(function (entry) { if (entry.at === pos) addGuides(state, entry.lines); });
+    }
+    restoreGuides(0);
+    for (var i = 0; i < steps.length; i++) {
+      var op = steps[i] && steps[i].op;
+      if (!op || !['base', 'fold', 'crease', 'flip', 'rotate', 'unfold', 'unfoldAll', 'unfoldLayer', 'peelLayer'].includes(op.type)) throw new Error('第 ' + (i + 1) + ' 步：不支持的操作');
+      var r = SF.applyOp(state, op, i + 1);
+      if (r.error) throw new Error('第 ' + (i + 1) + ' 步：' + r.error);
+      meta.push(this._metaFor(op, state, r));
+      state = r.state; restoreGuides(i + 1); history.push(state);
+    }
+    return { steps: steps, history: history, meta: meta, guides: guides };
+  };
   P.loadModel = function (m) {
+    var steps = m.steps.map(function (st) { return { title: st.title, description: st.description, op: Object.assign({}, st.op) }; });
+    var built = this._buildHistory(steps, m.width, m.height, m.guides);
     this.reset(m.width, m.height);
     this.model = m;
-    var s = this.history[0];
-    for (var i = 0; i < m.steps.length; i++) {
-      var st = m.steps[i], r = SF.applyOp(s, st.op);
-      if (r.error) { console.warn('step', i, r.error); break; }
-      this.history.push(r.state);
-      this.steps.push({ title: st.title, description: st.description, op: st.op });
-      this.meta.push(this._metaFor(st.op, s, r));
-      s = r.state;
-    }
+    Object.assign(this, built);
     this._fit(true); this._changed();
     this.onStatus('教程：' + m.name + ' — 点击“下一步”或按 → 键开始');
   };
@@ -69,88 +82,81 @@
    */
   P.setStepKind = function (i, kind) {
     var step = this.steps[i];
-    if (!step || !step.op) return null;
-    var t = step.op.type;
-    if (t !== 'fold' && t !== 'crease') return null;
-    if (!kind) kind = step.op.kind === 'mountain' ? 'valley' : 'mountain';
+    if (!step || !step.op || !['fold', 'crease'].includes(step.op.type)) return null;
+    kind = kind || (step.op.kind === 'mountain' ? 'valley' : 'mountain');
     if (step.op.kind === kind) return kind;
-    if (this.anim) this._finishAnim();
-    var w = this.history[0].width, h = this.history[0].height;
-    var steps = this.steps.map(function (x, k) {
-      return { title: x.title, description: x.description, user: x.user,
-               op: k === i ? Object.assign({}, x.op, { kind: kind }) : x.op };
-    });
-    // 从头重放：改动只影响这一折及其之后的层序
-    var hist = [SF.create({ width: w, height: h })], metas = [], st = hist[0];
-    for (var k = 0; k < steps.length; k++) {
-      var r = SF.applyOp(st, steps[k].op);
-      if (r.error) { this.onStatus('⚠ 第 ' + (k + 1) + ' 步折不出来：' + r.error); return null; }
-      hist.push(r.state); metas.push(this._metaFor(steps[k].op, st, r)); st = r.state;
-    }
-    var keepPos = Math.min(this.pos, hist.length - 1);
-    this.steps = steps; this.history = hist; this.meta = metas;
-    this.pos = keepPos;
-    this.creases = [];
-    this._changed();
-    this.onStatus('第 ' + (i + 1) + ' 步已改成' + (kind === 'mountain' ? '山折' : '谷折') + '，并自动重折了一遍');
+    var changes = {}; changes[i + 1] = kind;
+    try { this.setStepKinds(changes); }
+    catch (e) { this.onStatus('⚠ ' + e.message); return null; }
     return kind;
+  };
+  P.setStepKinds = function (changes) {
+    var steps = this.steps.map(function (step, i) {
+      var kind = changes[i + 1];
+      if (!kind) return step;
+      if (!['fold', 'crease'].includes(step.op.type) || !['valley', 'mountain'].includes(kind)) throw new Error('第 ' + (i + 1) + ' 步无法改向');
+      var title = (step.title || '').replace(/^(压痕（)?(谷折|山折)/, function (_, prefix) {
+        return (prefix || '') + (kind === 'mountain' ? '山折' : '谷折');
+      });
+      return Object.assign({}, step, { title: title, op: Object.assign({}, step.op, { kind: kind }) });
+    });
+    var built = this._buildHistory(steps, this.state().width, this.state().height, this.guides);
+    this.anim = null; this.ui = { mode: 'idle' };
+    Object.assign(this, built);
+    this._fit(); this._changed();
+    this.onStatus('已按新折向重折，当前第 ' + this.pos + ' 步');
   };
 
   P.next = function () { if (this.anim) this._finishAnim(); if (!this.canRedo()) return; this._animate(this.pos, +1); };
   P.prev = function () { if (this.anim) this._finishAnim(); if (!this.canUndo()) return; this._animate(this.pos - 1, -1); };
   P.redo = P.next; P.undo = P.prev;
-  P.gotoStep = function (i) {
+  P.gotoStep = function (i, instant) {
     i = Math.max(0, Math.min(this.history.length - 1, i));
     if (this.anim) this._finishAnim();
-    if (i === this.pos + 1) return this.next();
-    if (i === this.pos - 1) return this.prev();
+    if (!instant && i === this.pos + 1) return this.next();
+    if (!instant && i === this.pos - 1) return this.prev();
     this.pos = i; this.ui = { mode: 'idle' }; this._fit(); this._changed();
   };
   P.flip = function () { this._userOp({ type: 'flip' }, '翻面', '把纸翻过来。'); };
   P.rotate = function (deg) { this._userOp({ type: 'rotate', deg: deg }, '旋转 ' + (deg > 0 ? '+' : '') + deg + '°', '在桌面上旋转纸张。'); };
-  /**
-   * 点击处：打开该处最上面那一层所在的折——效果是回到“折这一层之前”的样子。
-   * 引擎会把那一折从历史里去掉后按纸面坐标重放，所以后面的折、折痕都不受影响。
-   */
-  /** 「点折痕折一步」：点到哪条折痕，就按**那条折痕自己的山/谷**沿它折一步（Shift 反向折） */
-  P.foldAlongCreaseAt = function (world, invert) {
-    var seg = this._nearestCrease(world, null);
-    if (!seg) { this.onStatus('⚠ 点在纸上的折痕附近（会高亮），再点一次'); this.dirty = true; return false; }
-    var line = { a: seg.a.slice(), b: seg.b.slice() };
+  /** 悬停预览与点击共用同一条可见折痕、同一侧和同一个山谷方向。 */
+  function creaseOpAt(view, world, invert) {
+    var line = view._nearestCrease(world, null);
+    if (!line) return null;
     var side = world;
-    if (Math.abs(OG.orient(line.a, line.b, side)) < 1e-9) {
-      // 正好点在折痕上：两侧各取一个小偏移，折“纸面积小”的那一侧（通常就是想折的那片角）
-      var stt = this.state();
-      var eps = 0.03 * Math.max(stt.width, stt.height);
-      var dx = line.b[0] - line.a[0], dy = line.b[1] - line.a[1], L = Math.hypot(dx, dy) || 1;
-      var nx = -dy / L, ny = dx / L;
+    var normal = OG.perp(OG.norm(OG.sub(line.b, line.a)));
+    if (Math.abs(OG.dot(OG.sub(world, line.a), normal)) * view.view.s < 0.5) {
+      // 正好点在线上（含亚像素舍入）：从折痕内侧取样，优先翻起较小的那一侧。
+      var stt = view.state(), eps = Math.min(stt.width, stt.height) * 1e-5;
+      var t = Math.min(0.99, Math.max(0.01, OG.projectT(world, line.a, line.b)));
+      var foot = OG.lerp(line.a, line.b, t);
       var best = null;
-      [[1], [-1]].forEach(function (sgn) {
-        var q = [world[0] + nx * eps * sgn[0], world[1] + ny * eps * sgn[0]];
+      [1, -1].forEach(function (sgn) {
+        var q = OG.add(foot, OG.scale(normal, eps * sgn));
         if (!SF.facetAt(stt, q)) return;
-        // 这一侧的纸面积
         var area = 0;
         stt.facets.forEach(function (f) {
-          var P = f.poly.map(function (q2) { return SF.affine.apply(f.T, q2); });
-          var c = OG.polyCentroid(P);
-          if (OG.orient(line.a, line.b, c) * sgn[0] <= 0) return;
-          area += Math.abs(OG.polyArea(P));
+          var part = SF.clipHalf(f.poly.map(function (p) { return SF.affine.apply(f.T, p); }), line.a, line.b, sgn);
+          if (part) area += Math.abs(OG.polyArea(part));
         });
         if (!best || area < best.area) best = { q: q, area: area };
       });
-      if (!best) { this.onStatus('⚠ 折痕这一侧没有纸'); this.dirty = true; return false; }
+      if (!best) return null;
       side = best.q;
     }
-    if (Math.abs(OG.orient(line.a, line.b, side)) < 1e-9) { this.onStatus('⚠ 点在折痕的一侧再试'); this.dirty = true; return false; }
-    // 山/谷按折痕本身来（折痕图里设的是谷就谷折、是山就山折）；没有类型时退回工具栏选择
-    var kind = seg.type === 'M' ? 'mountain' : (seg.type === 'V' ? 'valley' : this.kind);
-    if (invert) kind = kind === 'mountain' ? 'valley' : 'mountain';
-    var op = { type: 'fold', a: line.a, b: line.b, side: side, kind: kind, scope: this.scope };
-    if (this.foldAngle && this.foldAngle < 180) op.angle = this.foldAngle;
+    var kind = (line.type === 'M') !== !!invert ? 'mountain' : 'valley';
+    var op = { type: 'fold', a: line.a, b: line.b, side: side, kind: kind, scope: view.scope };
+    if (view.foldAngle && view.foldAngle < 180) op.angle = view.foldAngle;
+    return op;
+  }
+  P.foldAlongCreaseAt = function (world, invert) {
+    var op = creaseOpAt(this, world, invert);
+    if (!op) { this.onStatus('请靠近可见折痕，看到预览后点击；纸边不能用来折叠'); return false; }
+    var name = op.kind === 'mountain' ? '山折' : '谷折';
     var n = this.steps.filter(function (x) { return x.user; }).length + 1;
-    var ok = this._userOp(op, (kind === 'mountain' ? '山折' : '谷折') + '（沿折痕，第 ' + n + ' 次自定义）',
+    var ok = this._userOp(op, name + '（沿折痕，第 ' + n + ' 次自定义）',
       '沿纸上已有的折痕折一步' + (invert ? '（Shift 反向）' : ''));
-    if (ok) this.onStatus('这条折痕是' + (kind === 'mountain' ? '山折' : '谷折') + '，已按它折了一步' + (invert ? '（Shift 反向）' : ''));
+    if (ok) this.onStatus('已沿折痕' + name + '一步' + (invert ? '（Shift 反向）' : ''));
     return ok;
   };
 
@@ -170,12 +176,7 @@
     if (probe.error) { this.onStatus('⚠ ' + probe.error); return false; }
     var n = this.steps.filter(function (x) { return x.user; }).length + 1;
     // 折叠序号 → 步骤号（教程里“第 8 步”这种）
-    var stepNo = 0, ord = 0;
-    this.steps.forEach(function (st2, i) {
-      var t = st2.op && st2.op.type;
-      if (t === 'fold' || t === 'crease') ord++;
-      if (ord === probe.foldNo) stepNo = i + 1;
-    });
+    var stepNo = st0.ops[probe.foldNo - 1].stage;
     var where = stepNo ? ('第 ' + stepNo + ' 步') : ('第 ' + probe.foldNo + ' 折');
     this.onStatus('打开了' + where + '折的那一折，回到折之前的样子（折痕保留）');
     return this._userOp({ type: 'unfoldLayer', point: paperPt, nth: 1 },
@@ -197,7 +198,7 @@
   P.unfoldOne = function () {
     var st = this.state();
     // 按「折」的历史判断（翻面/旋转之后也能打开上次的折）
-    var hasFold = (st.ops || []).some(function (o) { return o.type === 'fold'; }) || (st.snaps && st.snaps.length);
+    var hasFold = (st.ops || []).some(function (o) { return o.type === 'fold' || o.type === 'base'; }) || (st.snaps && st.snaps.length);
     if (!hasFold) { this.onStatus('还没有可以打开的折了'); return false; }
     return this._userOp({ type: 'unfold' }, '打开上一折（留折痕）', '把最近折的那一下打开，折痕留在纸上');
   };
@@ -219,40 +220,17 @@
     deg = Math.max(0, Math.min(180, Math.round(deg)));
     if (deg >= 180) delete st.op.angle; else st.op.angle = deg;
 
-    // 这一步是第几次折叠（fold 与 crease 都会记折痕，折叠序号一致）
-    var ordinal = 0;
-    for (var q = 0; q <= i; q++) {
-      var t = this.steps[q] && this.steps[q].op && this.steps[q].op.type;
-      if (t === 'fold' || t === 'crease') ordinal++;
-    }
+    var ordinal = i + 1;
     // 只改「这一步折出来的」折痕，后续步骤的折痕不动
     this.history.forEach(function (state) {
       if (!state || !state.creases) return;
       state.creases.forEach(function (c) { if (c.stage === ordinal) c.foldAngle = deg; });
+      state.ops.forEach(function (op) { if (op.stage === ordinal) op.angle = deg; });
     });
     if (this.anim) this._finishAnim();
     this.dirty = true;
     this._changed();
     return true;
-  };
-
-  /** 用当前 steps 重新重放（慎用：会重建全部历史状态；改折角不要用这个） */
-  P._replay = function () {
-    if (this.anim) this._finishAnim();
-    var w = this.history[0].width, h = this.history[0].height;
-    var s = SF.create({ width: w, height: h });
-    var history = [s], meta = [];
-    for (var i = 0; i < this.steps.length; i++) {
-      var before = s, r = SF.applyOp(s, this.steps[i].op);
-      if (r.error) { this.onStatus('⚠ 步骤 ' + (i + 1) + '：' + r.error); break; }
-      history.push(r.state); meta.push(this._metaFor(this.steps[i].op, before, r));
-      s = r.state;
-    }
-    var keep = Math.min(this.pos, history.length - 1);
-    this.history = history; this.meta = meta; this.pos = keep;
-    this.steps.length = history.length - 1;
-    this._fit(); this._changed();
-    return this;
   };
 
   P.setShowStages = function (on) { this.showStages = !!on; this.dirty = true; return this.showStages; };
@@ -281,7 +259,7 @@
   /** 3D 展示：按 displayAngles 把折痕打开、投影绘制 */
   P._draw3D = function (ctx) {
     var self = this, W = this.W, H = this.H;
-    var m = this.model || { width: 1, height: 1 };
+    var m = this.model || this.state();
     // 每一步的折角：模型 displayAngles < 这一折操作自带的 angle < 180°；手动覆盖优先
     var self0 = this, angles = {};
     this.steps.forEach(function (s2, i) {
@@ -299,7 +277,7 @@
       angles = {};   // 对称对开时，其余折痕都折平
       this.steps.forEach(function (s3, i3) { angles[i3] = (m.displayAngles && m.displayAngles[i3] !== undefined) ? m.displayAngles[i3] : 180; });
     }
-    var pose = SF.threeDPose(this.steps.map(function (s2) { return { op: s2.op }; }), {
+    var pose = SF.threeDPose(this.steps.slice(0, this.pos), {
       width: m.width || 1, height: m.height || 1, angles: angles, openByLine: openOpt || undefined
     });
     var mn = pose.min, mx = pose.max;
@@ -322,19 +300,13 @@
       var zs = 0;
       pr.forEach(function (q) { zs += q[2]; });
       zs /= pr.length;
-      var ax = pr[1][0] - pr[0][0], ay = pr[1][1] - pr[0][1], bx = pr[2][0] - pr[0][0], by = pr[2][1] - pr[0][1];
-      var cross = ax * by - ay * bx;
-      // 用三维法向做朗伯光照，让立起来的机翼看得出厚度方向
-      var A = poly.pts[0], B = poly.pts[1], C = poly.pts[2];
-      var u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], v = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
-      var n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
-      var nl = Math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) || 1;
-      n = [n[0] / nl, n[1] / nl, n[2] / nl];
+      // 纸面正反与三角形顶点的排列顺序无关。平折时必须按真实层序绘制。
+      var n = poly.front;
       // 把法向旋到相机空间
       var n1x = cy * n[0] - sy * n[1], n1y = sy * n[0] + cy * n[1], n1z = n[2];
       var n2y = cp * n1y - sp * n1z, n2z = sp * n1y + cp * n1z;
       var lam = Math.abs(n1x * LIGHT[0] + n2y * LIGHT[1] + n2z * LIGHT[2]);
-      items.push({ pr: pr, z: zs, front: cross < 0, lit: 0.72 + 0.42 * lam });
+      items.push({ pr: pr, z: mx[2] - mn[2] < 1e-8 ? poly.layer : zs, front: n2z > 0, lit: 0.72 + 0.42 * lam });
     });
     items.sort(function (a, b) { return a.z - b.z; });
     items.forEach(function (d) {
@@ -355,187 +327,66 @@
     ctx.restore();
   };
   P.state = function () { return this.history[this.pos]; };
-  /** 折痕图：每条折痕带上“是第几步折出来的”（1 基，按步骤号而不是按折叠次数） */
+  // 生成时已记录实际步骤编号，不再按包围盒猜测（两条对角线包围盒相同）。
   P.getCreasePattern = function () {
-    var cp = SF.creasePattern(this.state(), this.model ? this.model.name + ' 折痕' : '分步折叠折痕');
-    var stepOf = this._creaseStepMap();
-    cp.lines.forEach(function (l) {
-      if (l.type === 'B') return;
-      var k = (Math.min(l.a[0], l.b[0]).toFixed(6) + ',' + Math.min(l.a[1], l.b[1]).toFixed(6) + ',' +
-               Math.max(l.a[0], l.b[0]).toFixed(6) + ',' + Math.max(l.a[1], l.b[1]).toFixed(6) + ',' + l.type);
-      if (stepOf[k]) l.stage = stepOf[k];
-    });
-    return cp;
+    return SF.creasePattern(this.state(), this.model ? this.model.name + ' 折痕' : '分步折叠折痕');
   };
-  /** 重放一遍步骤，记录每条折痕是哪一步产生的：key → 步号(1 基) */
-  P._creaseStepMap = function () {
-    var out = {};
-    var st = SF.create({ width: this.history[0].width, height: this.history[0].height });
-    var before = {};
-    function keyOf(c) {
-      var A = c.a, B = c.b;
-      return (Math.min(A[0], B[0]).toFixed(6) + ',' + Math.min(A[1], B[1]).toFixed(6) + ',' +
-              Math.max(A[0], B[0]).toFixed(6) + ',' + Math.max(A[1], B[1]).toFixed(6) + ',' + c.type);
-    }
-    this.steps.forEach(function (step, i) {
-      var r = SF.applyOp(st, step.op);
-      if (r.error) return;
-      st = r.state;
-      st.creases.forEach(function (c) {
-        var k = keyOf(c);
-        if (before[k] === undefined) { before[k] = i + 1; out[k] = i + 1; }
-      });
-    });
-    return out;
-  };
-  /** 全部步骤折完后的折痕图（保存作品时做缩略图用） */
   P.getFinalCreasePattern = function () {
-    var st = this.history.length ? this.history[this.history.length - 1] : this.state();
-    return SF.creasePattern(st, this.model ? this.model.name + ' 折痕' : '分步折叠折痕');
+    return SF.creasePattern(this.history[this.history.length - 1], this.model ? this.model.name + ' 折痕' : '分步折叠折痕');
   };
-  /**
-   * 插入一个“基本型”：清空当前纸，按基本型的步骤折好，之后可以在它上面继续折。
-   * 已有步骤时先问一下（会覆盖），因为基本型必须从整张纸开始。
-   */
   P.insertBase = function (base) {
-    if (!base) return false;
-    var stepList = base.steps || (base.state && base.state.steps) || [];
-    if (!stepList.length) return false;
-    if (this.steps.length) {
-      var n = this.steps.length;
-      if (!window.confirm('当前已有 ' + n + ' 步。插入基本型会清空这些步骤，从整张纸重新折。要继续吗？')) return false;
-    }
-    if (this.anim) this._finishAnim();
-    // 用当前选中的纸张：正方形纸直接放；长方形的纸（A4）只在“上方最大的一块正方形”里折基本型，
-    // 剩下的那截纸留着当平纸条（和图纸上“三角 + 下方纸条”的样子一致）。
-    var cur = this.state();
-    var bw = base.width || 1, bh = base.height || 1;
-    var w = cur.width || bw, h = cur.height || bh;
-    var side = Math.min(w, h);            // 正方形区域边长
-    var sx = side / bw, sy = side / bh;   // 等比缩放（基本型必须放在正方形里）
-    var at = function (p) { return [p[0] * sx, p[1] * sy]; };
-    var strip = null;                     // 剩下的那截纸（长方形时才有）
-    if (h > side + 1e-9) strip = [[0, side], [side, side], [side, h], [0, h]];
-    else if (w > side + 1e-9) strip = [[side, 0], [w, 0], [w, h], [side, h]];
+    if (!base || !base.steps || !base.steps.length) return false;
+    var w = this.state().width, h = this.state().height;
+    var resize = base.id === 'squarebase' && Math.abs(w - h) > 1e-9;
+    var warning = resize ? '正方基本型需要正方形纸，将换为 1:1 的新纸。' : '';
+    if (this.steps.length || this.state().creases.length) warning += '插入基本型将清空当前步骤和折痕。';
+    if (warning && !window.confirm(warning + '要继续吗？')) return false;
+    if (resize) w = h = 1;
+    var steps = base.steps.map(function (step) {
+      var op = Object.assign({}, step.op);
+      if (op.type === 'base' && h > w) return { title: step.title + '（A4）', description: '上方正方形沿两条谷折对角线和横向山折中线收拢，下方纸条保持平整。', op: op, user: true };
+      ['a', 'b', 'side'].forEach(function (key) { if (op[key]) op[key] = [op[key][0] * w, op[key][1] * h]; });
+      return Object.assign({}, step, { op: op, user: true });
+    });
+    var built;
+    try { built = this._buildHistory(steps, w, h); }
+    catch (e) { this.onStatus('⚠ ' + e.message); return false; }
     this.reset(w, h);
-    // 长方形纸（A4）专用：基本型自己给出“上半折好 + 下半纸条”的折叠状态
-    if (strip && typeof base.stateRect === 'function') {
-      var R = base.stateRect(w, h);
-      var stR = SF.clone(this.history[0]);
-      stR.facets = R.facets.map(function (f, i) {
-        return { id: i, poly: f.poly.map(function (q) { return q.slice(); }), T: { m: f.T.m.slice(), t: f.T.t.slice() }, layer: f.layer };
-      });
-      stR.nextId = stR.facets.length + 1;
-      stR.creases = (R.creases || []).map(function (c) { return { a: c.a.slice(), b: c.b.slice(), type: c.type, angle: c.angle == null ? 180 : c.angle }; });
-      if (SF.compactLayers) SF.compactLayers(stR);
-      this.history.push(stR);
-      this.steps.push({ title: (R.steps && R.steps[0] && R.steps[0].title) || base.name,
-                        description: (R.steps && R.steps[0] && R.steps[0].description) || base.description,
-                        op: { type: 'base' }, user: true });
-      this.meta.push({ type: 'instant' });
-      this.pos = this.history.length - 1;
-      this._fit(true);
-      this._changed();
-      this.onStatus('已插入「' + base.name + '」：上半两层三角 + 下半纸条，可以接着往下折');
-      return true;
-    }
-    // 有 state 的（真正的收拢结果）直接放进去，算作一步
-    if (base.state && base.state.facets && base.state.facets.length) {
-      var st0 = SF.clone(this.history[0]);
-      st0.facets = base.state.facets.map(function (f, i) {
-        var m = f.T.m;
-        return {
-          id: i,
-          poly: f.poly.map(function (q) { return at(q); }),
-          // 世界坐标也跟着纸张比例拉伸：m' = S·m·S⁻¹，t' = S·t
-          T: { m: [m[0], m[1] * sy / sx, m[2] * sx / sy, m[3]], t: [f.T.t[0] * sx, f.T.t[1] * sy] },
-          layer: f.layer
-        };
-      });
-      st0.nextId = st0.facets.length + 1;
-      if (strip) {
-        // 长方形纸（A4）：折痕 = 两条对角线（谷）+ **整张纸正中间那条横山折**（y = 纸高/2）
-        // 竖向中脊不是折痕（那是折出来的边），所以不放
-        st0.creases = (base.state.creases || [])
-          .filter(function (c) { return Math.abs(c.a[0] - c.b[0]) > 1e-9; })
-          .map(function (c) { return { a: at(c.a), b: at(c.b), type: 'V', angle: c.angle == null ? 180 : c.angle }; });
-        st0.creases.push({ a: [0, h / 2], b: [w, h / 2], type: 'M', angle: 180 });
-      } else {
-        st0.creases = (base.state.creases || []).map(function (c) {
-          return { a: at(c.a), b: at(c.b), type: c.type, angle: c.angle == null ? 180 : c.angle };
-        });
-      }
-      if (strip) {
-        st0.facets.push({ id: st0.facets.length, poly: strip.map(function (q) { return q.slice(); }),
-                          T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 0 });
-        st0.nextId = st0.facets.length + 1;
-      }
-      if (SF.compactLayers) SF.compactLayers(st0);
-      this.history.push(st0);
-      this.steps.push({ title: (base.state.steps && base.state.steps[0] && base.state.steps[0].title) || base.name,
-                        description: (base.state.steps && base.state.steps[0] && base.state.steps[0].description) || base.description,
-                        op: { type: 'base' }, user: true });
-      this.meta.push({ type: 'instant' });
-      this.pos = this.history.length - 1;
-      this._fit(true);
-      this._changed();
-      this.onStatus('已插入「' + base.name + '」：4 层、中间一条脊，可以接着往下折');
-      return true;
-    }
-    var s = this.history[0];
-    for (var i = 0; i < stepList.length; i++) {
-      var st = stepList[i];
-      var op = st.op;
-      if (sx !== 1 || sy !== 1) {
-        op = JSON.parse(JSON.stringify(st.op));
-        if (op.a) op.a = at(op.a);
-        if (op.b) op.b = at(op.b);
-        if (op.side) op.side = at(op.side);
-      }
-      var r = SF.applyOp(s, op);
-      if (r.error) { this.onStatus('⚠ 基本型第 ' + (i + 1) + ' 步折不出来：' + r.error); return false; }
-      this.history.push(r.state);
-      this.steps.push({ title: st.title, description: st.description, op: op, user: true });
-      this.meta.push(this._metaFor(op, s, r));
-      s = r.state;
-    }
-    this.pos = this.history.length - 1;
-    if (strip) {
-      var sp = SF.clone(this.history[this.pos]);
-      sp.facets.push({ id: sp.facets.length, poly: strip.map(function (q) { return q.slice(); }), T: { m: [1, 0, 0, 1], t: [0, 0] }, layer: 0 });
-      sp.nextId = sp.facets.length + 1;
-      if (SF.compactLayers) SF.compactLayers(sp);
-      this.history[this.pos] = sp;
-    }
-    this._fit(true);
-    this._changed();
-    this.onStatus('已插入「' + base.name + '」：共 ' + stepList.length + ' 步，可以接着往下折');
+    Object.assign(this, built);
+    this.pos = steps.length;
+    this._fit(true); this._changed();
+    this.onStatus('已插入「' + base.name + '」：共 ' + steps.length + ' 步，可以继续折叠或进入 3D 回看');
     return true;
   };
 
-  /** 把一张折痕图作为“参考折痕”载入当前状态：只画在纸上（角度 0），方便一条条点着折 */
-  P.setGuideCreases = function (doc) {
-    if (!doc || !doc.lines || !doc.lines.length) return 0;
-    var st = SF.clone(this.state());
+  function addGuides(st, lines) {
     var seen = {};
     function key(c) {
       var A = c.a, B = c.b;
-      return [Math.min(A[0], B[0]), Math.min(A[1], B[1]), Math.max(A[0], B[0]), Math.max(A[1], B[1])]
-        .map(function (x) { return (+x).toFixed(6); }).join(',');
+      function point(p) { return Math.round(p[0] * 1e7) + ',' + Math.round(p[1] * 1e7); }
+      return [point(A), point(B)].sort().join('|');
     }
     st.creases.forEach(function (c) { seen[key(c)] = 1; });
     var added = 0;
-    doc.lines.forEach(function (l) {
-      if (l.type === 'B') return;
-      var c = { a: [l.a[0], l.a[1]], b: [l.b[0], l.b[1]], type: (l.type === 'M' ? 'M' : 'V'), angle: 0,
-                stage: l.stage, foldAngle: l.foldAngle };
+    lines.forEach(function (l) {
+      if (l.type !== 'M' && l.type !== 'V') return;
+      var c = { a: l.a.slice(), b: l.b.slice(), type: l.type, angle: 0, stage: 0, foldAngle: l.foldAngle };
       if (seen[key(c)]) return;
       seen[key(c)] = 1; st.creases.push(c); added++;
     });
+    return added;
+  }
+  /** 参考线不占折叠步骤，但记录载入时点，回放和写回时一并还原。 */
+  P.setGuideCreases = function (doc) {
+    if (!doc || !doc.lines || !doc.lines.length) return 0;
+    if (this.anim) this._finishAnim();
+    var st = SF.clone(this.state()), added = addGuides(st, doc.lines);
+    if (!added) return 0;
+    var lines = st.creases.slice(-added);
+    this.guides.push({ at: this.pos, lines: lines });
     this.history[this.pos] = st;
-    this._invalidatePreview && this._invalidatePreview();
-    this.dirty = true;
-    this.onStatus('已载入 ' + added + ' 条参考折痕：用「点折痕折一步」一条条点着折');
+    for (var i = this.pos + 1; i < this.history.length; i++) addGuides(this.history[i], lines);
+    this._changed();
     return added;
   };
 
@@ -545,6 +396,7 @@
 
   // ------------------------------------------------------------------ history helpers
   P._metaFor = function (op, before, r) {
+    if (op.type === 'base') return { type: 'base', op: op };
     if (op.type === 'fold') return { type: 'fold', a: op.a, b: op.b, kind: op.kind, moved: r.moved };
     if (op.type === 'flip') { var c = SF.bounds(before).center; return { type: 'flip', a: [c[0], c[1] - 1], b: [c[0], c[1] + 1], kind: 'valley', moved: 'all' }; }
     if (op.type === 'crease') return { type: 'crease', a: op.a, b: op.b, kind: op.kind, moved: r.moved };
@@ -553,9 +405,10 @@
   };
   P._userOp = function (op, title, desc) {
     if (this.anim) this._finishAnim();
-    var before = this.state(), r = SF.applyOp(before, op);
+    var before = this.state(), r = SF.applyOp(before, op, this.pos + 1);
     if (r.error) { this.onStatus('⚠ ' + r.error); return false; }
     this.history.length = this.pos + 1; this.steps.length = this.pos; this.meta.length = this.pos;
+    this.guides = this.guides.filter(function (g) { return g.at <= this.pos; }, this);
     this.history.push(r.state);
     this.steps.push({ title: title, description: desc, op: op, user: true });
     this.meta.push(this._metaFor(op, before, r));
@@ -641,6 +494,15 @@
     if (!a) return faces.map(function (f) { return { pts: f.poly.map(self.toScreen, self), face: f, back: f.flipped, light: 1, lift: 0 }; });
     var t = ease(Math.min(1, (performance.now() - a.t0) / DUR));
     var m = a.meta;
+    if (m.type === 'base') {
+      var pose = SF.threeDPose([m.op], { width: st.width, height: st.height, ramp: { 0: a.dir > 0 ? t : 1 - t } });
+      return faces.map(function (face) {
+        var p = pose.polys[face.id];
+        var z = p.pts.reduce(function (sum, q) { return sum + q[2]; }, 0) / p.pts.length;
+        return { pts: p.pts.map(self.toScreen, self), face: face, back: p.front[2] < 0,
+          light: 0.72 + 0.28 * Math.abs(p.front[2]), lift: z };
+      }).sort(function (a, b) { return a.lift - b.lift; });
+    }
     if (m.type === 'instant') return faces.map(function (f) { return { pts: f.poly.map(self.toScreen, self), face: f, back: f.flipped, light: 1, lift: 0 }; });
     if (m.type === 'rotate' && m.deg && m.center) {
       var ang = -(a.dir > 0 ? 1 - t : t) * m.deg * Math.PI / 180, c = m.center;
@@ -756,7 +618,27 @@
       ctx.beginPath(); d.pts.forEach(function (p, i) { if (i) ctx.lineTo(p[0], p[1]); else ctx.moveTo(p[0], p[1]); }); ctx.closePath();
       ctx.strokeStyle = shade(rgb, 0.55); ctx.globalAlpha = 0.75; ctx.lineWidth = 1; ctx.lineJoin = 'round'; ctx.stroke(); ctx.globalAlpha = 1;
     });
+    if (!this.anim && this.tool === 'foldcrease' && this.ui.creasePointer) {
+      var ui = this.ui, mouse = ui.creasePointer;
+      var op = creaseOpAt(this, this.toWorld(mouse.x, mouse.y), mouse.shift);
+      ui.hoverCrease = null;
+      if (op) {
+        var key = [op.a, op.b, op.kind, op.scope, op.angle, op.scope === 'all' ? Math.sign(OG.orient(op.a, op.b, op.side)) : op.side].join('|');
+        var res = key === ui.previewKey ? ui.preview.res : SF.fold(st, op);
+        ui.previewKey = key; ui.preview = { op: op, res: res };
+        var mountain = op.kind === 'mountain';
+        ui.hoverCrease = { a: op.a, b: op.b, type: mountain ? 'M' : 'V' };
+        this._drawPreview(ctx, res, op);
+        var a = this.toScreen(op.a), b = this.toScreen(op.b);
+        ctx.save(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 7; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); ctx.restore();
+        var text = res.error || ((mountain ? '山折 · 向后' : '谷折 · 向前') + (mouse.shift ? '（反向）' : ''));
+      } else {
+        ui.preview = null; ui.previewKey = null;
+      }
+    }
     if (!this.anim) this._drawUI(ctx);
+    if (text) this._label(ctx, [Math.max(0, Math.min(mouse.x, W - text.length * 12 - 24)), Math.max(26, mouse.y)], text);
   };
 
   P._lineStyle = function (ctx, kind) {
@@ -886,14 +768,45 @@
       line: '折线：在纸上拖出一条折线（Shift 约束 22.5°），然后点击要翻折的一侧；Esc 取消',
       p2p: '点到点：先点击要移动的点，再点击目标点（靠近水平/垂直/45° 会自动对齐）',
       e2e: '边到边：先点击要移动的边（纸边或压痕），再点击目标边',
-      foldcrease: '点折痕折一步：鼠标靠近折痕会高亮，点一下按这条折痕自己的山/谷折（Shift 反向折）；点在哪一侧，那一侧就翻过去',
+      foldcrease: '靠近折痕预览，点击要翻起的一侧。按当前纸面山折（红）或谷折（蓝），按住 Shift 反向',
       linefold: '点到对称线：先点要折的那一层上的一个点，再点作为对称轴的折痕或纸边，这一层就沿它翻过去',
       pan: '平移：拖动画布；滚轮缩放，双击复位视图'
     }[this.tool] || '';
   };
   /** 当前平面里所有可当对称轴的线段：每片纸的边 + 压平的折痕（都换算到平面坐标） */
-  P._axisSegments = function () {
+  P._axisSegments = function (creasesOnly) {
     var st = this.state(), out = [];
+    if (creasesOnly) {
+      // 与画布绘制顺序一致：从上向下取折痕，每一段都扣掉上层纸遮住的部分。
+      var faces = SF.visibleFaces(st).reverse();
+      faces.forEach(function (face, index) {
+        st.creases.forEach(function (c) {
+          if (c.type !== 'M' && c.type !== 'V') return;
+          var seg = clipSegConvex(c.a, c.b, face.paper);
+          if (!seg) return;
+          // 导入的折痕图也可能把原纸外框标成了山/谷线。
+          if ([0, 1].some(function (k) {
+            var v = seg[0][k];
+            return Math.abs(v - seg[1][k]) < 1e-8 && (Math.abs(v) < 1e-8 || Math.abs(v - (k ? st.height : st.width)) < 1e-8);
+          })) return;
+          var parts = [[SF.affine.apply(face.T, seg[0]), SF.affine.apply(face.T, seg[1])]];
+          for (var j = 0; j < index && parts.length; j++) {
+            var next = [];
+            parts.forEach(function (part) {
+              var hidden = clipSegConvex(part[0], part[1], faces[j].poly);
+              if (!hidden) { next.push(part); return; }
+              if (OG.dist(part[0], hidden[0]) > 1e-6) next.push([part[0], hidden[0]]);
+              if (OG.dist(part[1], hidden[1]) > 1e-6) next.push([hidden[1], part[1]]);
+            });
+            parts = next;
+          }
+          // 引擎按正面记录山谷；背面朝上时，当前视角的折法相反。
+          var type = (c.type === 'M') !== face.flipped ? 'M' : 'V';
+          parts.forEach(function (part) { add(part[0], part[1], type); });
+        });
+      });
+      return out;
+    }
     function add(A, B, type) {
       if (OG.dist(A, B) < 1e-6) return;
       for (var i = 0; i < out.length; i++) {
@@ -934,7 +847,16 @@
   /** 离鼠标最近的对称轴线段（屏幕上 10 像素以内） */
   P._nearestCrease = function (w, exceptPoint) {
     var tol = 10 / this.view.s, best = null, bd = tol;
-    this._axisSegments().forEach(function (sg) {
+    // 点到对称线允许纸边；直接点折痕只取可见山谷线，缓存到当前纸张状态切换为止。
+    var axes;
+    if (exceptPoint) axes = this._axisSegments();
+    else {
+      if (this._creaseState !== this.state()) {
+        this._creaseState = this.state(); this._visibleCreases = this._axisSegments(true);
+      }
+      axes = this._visibleCreases;
+    }
+    axes.forEach(function (sg) {
       if (exceptPoint && Math.abs(OG.orient(sg.a, sg.b, exceptPoint)) / OG.dist(sg.a, sg.b) < 1e-6) return;   // 点在这条线上就不能当轴
       var d = OG.pointSegDist(w, sg.a, sg.b);
       if (d < bd) { bd = d; best = { a: sg.a.slice(), b: sg.b.slice(), type: sg.type, dist: d }; }
@@ -1066,12 +988,24 @@
     var self = this, c = this.canvas, drag = null;
     c.style.touchAction = 'none'; c.style.cursor = 'crosshair';
     function pos(e) { var r = c.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+    // 刚选工具时焦点还在按钮上；只在指针停在画布期间监听 Shift，不抢走焦点。
+    function creaseShift(e) {
+      if (e.key !== 'Shift' || !self.ui.creasePointer) return;
+      self.ui.creasePointer.shift = e.shiftKey; self.dirty = true;
+    }
+    function clearCreaseHover() {
+      global.removeEventListener('keydown', creaseShift);
+      global.removeEventListener('keyup', creaseShift);
+      global.removeEventListener('blur', clearCreaseHover);
+      if (self.ui.creasePointer) { self.ui = { mode: 'idle' }; self.dirty = true; }
+    }
     this._h = {
       down: function (e) {
         c.focus && c.focus();
         var sp = pos(e), w = self.toWorld(sp[0], sp[1]);
         if (self.anim) return;
         c.setPointerCapture && c.setPointerCapture(e.pointerId);
+        if (self.tool === 'foldcrease') clearCreaseHover();
         if (self.show3d) { drag = { mode: 'orbit', sx: sp[0], sy: sp[1], yaw: self.rot3d.yaw, pitch: self.rot3d.pitch }; c.style.cursor = 'grabbing'; return; }
         if (e.button === 1 || e.button === 2 || self.tool === 'pan' || self._space) { drag = { mode: 'pan', sx: sp[0], sy: sp[1], ox: self.view.ox, oy: self.view.oy }; c.style.cursor = 'grabbing'; return; }
         drag = { mode: 'tool', sx: sp[0], sy: sp[1], w: w, moved: false };
@@ -1113,7 +1047,15 @@
           self.dirty = true;
           return;
         }
-        if (self.tool === 'foldcrease') { ui.hoverCrease = self._nearestCrease(w, null); self.dirty = true; return; }
+        if (self.tool === 'foldcrease' && !self.show3d) {
+          if (!ui.creasePointer) {
+            global.addEventListener('keydown', creaseShift);
+            global.addEventListener('keyup', creaseShift);
+            global.addEventListener('blur', clearCreaseHover);
+          }
+          ui.creasePointer = { x: sp[0], y: sp[1], shift: e.shiftKey };
+          self.dirty = true; return;
+        }
         if (self.tool === 'p2p') {
           if (ui.mode === 'p2p2') self._updatePreview(w); else ui.snap = self._snap(w);
           self.dirty = true; return;
@@ -1124,6 +1066,7 @@
         }
       },
       up: function (e) {
+        if (e.type === 'pointercancel') { drag = null; self.ui = { mode: 'idle' }; self.dirty = true; return; }
         if (self.show3d) { drag = null; c.style.cursor = 'grab'; self.dirty = true; return; }
         var sp = pos(e), w = self.toWorld(sp[0], sp[1]), d = drag; drag = null;
         if (d && d.mode === 'pan') { c.style.cursor = self.tool === 'pan' ? 'grab' : 'crosshair'; return; }
@@ -1181,7 +1124,7 @@
       },
       keyup: function (e) { if (e.key === ' ') self._space = false; },
       ctx: function (e) { e.preventDefault(); if (self.ui.mode !== 'idle') { self.ui = { mode: 'idle' }; self.dirty = true; self.onStatus(self._hint()); } },
-      leave: function () { if (self.ui) { self.ui.snap = null; self.ui.hoverEdge = null; self.dirty = true; } }
+      leave: function () { clearCreaseHover(); if (self.ui) { self.ui.snap = null; self.ui.hoverEdge = null; self.dirty = true; } }
     };
     c.addEventListener('pointerdown', this._h.down);
     c.addEventListener('pointermove', this._h.move);

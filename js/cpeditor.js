@@ -38,6 +38,16 @@
   function noop() {}
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
   function isMV(t) { return t === 'M' || t === 'V'; }
+  function setType(l, type, defaultAngle) {
+    if (!isMV(type)) delete l.angle;
+    else if (!isMV(l.type) || l.angle == null) l.angle = defaultAngle;
+    l.type = type;
+  }
+  function copyStage(src, dst) {
+    if (src.stage > 0) dst.stage = src.stage;
+    if (src.foldAngle != null) dst.foldAngle = src.foldAngle;
+    return dst;
+  }
   function fmtNum(n, d) { var s = n.toFixed(d === undefined ? 4 : d); return s.indexOf('.') >= 0 ? s.replace(/0+$/, '').replace(/\.$/, '') : s; }
   function gcd(a, b) { while (b) { var t = b; b = a % b; a = t; } return a; }
   function frac(i, n) { if (i === 0) return '0'; if (i === n) return '1'; var g = gcd(i, n); return (i / g) + '/' + (n / g); }
@@ -90,7 +100,7 @@
       var type = TYPES.indexOf(l.type) >= 0 ? l.type : 'U';
       if (sameSide(cl[0], cl[1], w, h, tol)) type = 'B'; else if (type === 'B') type = 'F';
       var ang = isMV(type) ? (l.angle === undefined || l.angle === null ? 180 : Math.min(180, Math.abs(+l.angle))) : 0;
-      segs.push({ a: cl[0], b: cl[1], type: type, angle: ang });
+      segs.push(copyStage(l, { a: cl[0], b: cl[1], type: type, angle: ang }));
     });
     var n = segs.length, params = segs.map(function () { return [0, 1]; });
     for (var i = 0; i < n; i++) for (var j = i + 1; j < n; j++) {
@@ -119,13 +129,15 @@
         var id = vid(OG.lerp(S.a, S.b, ps[k]));
         if (prev !== null && prev !== id) {
           var key = prev < id ? prev + '_' + id : id + '_' + prev, old = map[key];
-          if (!old || old.type !== 'B') map[key] = { v: [prev, id], type: S.type, angle: S.angle, o: order++ };
+          if (!old || old.source.type !== 'B') map[key] = { v: [prev, id], source: S, o: order++ };
         }
         prev = id;
       }
     }
     return Object.keys(map).map(function (k) { return map[k]; }).sort(function (x, y) { return x.o - y.o; })
-      .map(function (e) { return { a: verts[e.v[0]].slice(), b: verts[e.v[1]].slice(), type: e.type, angle: e.angle }; });
+      .map(function (e) {
+        return copyStage(e.source, { a: verts[e.v[0]].slice(), b: verts[e.v[1]].slice(), type: e.source.type, angle: e.source.angle });
+      });
   }
 
   // Merge collinear same-type segments that meet at a degree-2 vertex (left over after erasing a crossing crease).
@@ -144,15 +156,14 @@
         if (!list || list.length !== 2 || list[0] === list[1]) continue;
         var i = list[0], j = list[1], li = L[i], lj = L[j];
         if (!li || !lj || li.type !== lj.type || (li.angle || 0) !== (lj.angle || 0)) continue;
-        // 带“第几步”信息的折痕（从分步折叠送进来的）不合并：合并会丢掉步骤对应关系
-        if (li.stage !== undefined && lj.stage !== undefined && li.stage !== lj.stage) continue;
+        // 保留分步折痕的端点：同一步里也可能有多条需要分别编辑、写回的线段。
+        if (li.stage || lj.stage || li.foldAngle !== lj.foldAngle) continue;
         var atA = key(li.a) === k, P = atA ? li.a : li.b, fi = atA ? li.b : li.a, fj = key(lj.a) === k ? lj.b : lj.a;
         var d1 = OG.norm(OG.sub(fi, P)), d2 = OG.norm(OG.sub(fj, P));
         if (Math.abs(OG.cross(d1, d2)) > 1e-9 || OG.dot(d1, d2) > -0.5) continue;
         var m = { a: fi, b: fj, type: li.type };
         if (li.angle !== undefined) m.angle = li.angle;
-        if (li.stage !== undefined) m.stage = li.stage;
-        if (li.foldAngle !== undefined) m.foldAngle = li.foldAngle;
+        copyStage(li, m);
         L[i] = m; L[j] = null;
         delete adj[k];
         var kj = key(fj);
@@ -224,31 +235,12 @@
     if (CPg && typeof CPg.normalize === 'function') out = CPg.normalize(lines, { width: w, height: h });
     else out = fallbackNormalize(lines, w, h);
     out = mergeCollinear(out, Math.max(w, h));
-    // 归一化会重建线条（可能合并/拆分），这里把 stage / foldAngle 按几何位置重新挂回去
-    var src = (lines || []).filter(function (q) { return q.stage !== undefined || q.foldAngle !== undefined; });
-    function sameInfLine(q, l) {
-      var q1 = q.a, q2 = q.b, l1 = l.a, l2 = l.b;
-      var dq = [q2[0] - q1[0], q2[1] - q1[1]], dl = [l2[0] - l1[0], l2[1] - l1[1]];
-      var Lq = Math.hypot(dq[0], dq[1]), Ll = Math.hypot(dl[0], dl[1]);
-      if (Lq < 1e-12 || Ll < 1e-12) return false;
-      var crs = Math.abs(dq[0] * dl[1] - dq[1] * dl[0]) / (Lq * Ll);
-      if (crs > 1e-6) return false;                                   // 不平行
-      var off = Math.abs((l1[0] - q1[0]) * dq[1] - (l1[1] - q1[1]) * dq[0]) / Lq;
-      return off < 1e-6 * Math.max(w, h);                             // 同一条直线
-    }
+    // 两个归一化器都按来源线段传递步骤，重叠部分以后画的段为准。不要按无限直线重猜归属。
     return out.map(function (l) {
       var o = { a: [l.a[0], l.a[1]], b: [l.b[0], l.b[1]], type: l.type };
       if (isMV(l.type)) o.angle = (l.angle === undefined || l.angle === null) ? 180 : l.angle;
       else if (l.angle) o.angle = l.angle;
-      for (var i = 0; i < src.length; i++) {
-        var q = src[i];
-        if (q.type !== l.type) continue;
-        if (!sameInfLine(q, l)) continue;
-        if (q.stage !== undefined) o.stage = q.stage;
-        if (q.foldAngle !== undefined) o.foldAngle = q.foldAngle;
-        break;
-      }
-      return o;
+      return copyStage(l, o);
     });
   };
 
@@ -279,9 +271,10 @@
   P.getLines = function () { return clone(this.doc.lines); };
 
   // Commit a new line array. selSegs: array of [a,b] to re-select after normalization.
-  P._commit = function (lines, selSegs) {
+  P._commit = function (lines, selSegs, keepSegments) {
     var before = JSON.stringify(this.doc);
-    var norm = this._normalize(lines);
+    // 仅修改山谷属性时沿用已归一化的线段，避免再次吸附、合并而改变写回所需的几何键。
+    var norm = keepSegments ? lines : this._normalize(lines);
     if (JSON.stringify(norm) === JSON.stringify(this.doc.lines)) { this._rebuild(); this._draw(); return false; }
     this.past.push(before);
     if (this.past.length > this.historyLimit) this.past.shift();
@@ -296,7 +289,7 @@
     return true;
   };
   P.addLines = function (lines, select) {
-    var self = this, add = (lines || []).map(function (l) { return self._mkLine(l.a, l.b, l.type, l.angle); });
+    var self = this, add = (lines || []).map(function (l) { return copyStage(l, self._mkLine(l.a, l.b, l.type, l.angle)); });
     return this._commit(this.doc.lines.concat(add), select ? add.map(function (l) { return [l.a, l.b]; }) : null);
   };
   P._mkLine = function (a, b, type, angle) {
@@ -374,12 +367,12 @@
     this.sel = s; this._emitSel(); this._draw();
   };
   P.clearSelection = function () { this.sel = {}; this._emitSel(); this._draw(); };
-  P._modifySelected = function (fn) {
+  P._modifySelected = function (fn, keepSegments) {
     var idx = this.getSelection();
     if (!idx.length) return false;
     var lines = clone(this.doc.lines), segs = [];
     idx.forEach(function (i) { fn(lines[i]); segs.push([lines[i].a, lines[i].b]); });
-    return this._commit(lines, segs);
+    return this._commit(lines, segs, keepSegments);
   };
   P.deleteSelected = function () {
     var sel = this.sel;
@@ -391,22 +384,19 @@
   P.setSelectedType = function (t) {
     if (TYPES.indexOf(t) < 0) return false;
     var self = this;
-    return this._modifySelected(function (l) {
-      l.type = t;
-      if (isMV(t)) { if (l.angle === undefined || !l.angle) l.angle = self.defaultAngle; } else delete l.angle;
-    });
+    return this._modifySelected(function (l) { setType(l, t, self.defaultAngle); }, isMV(t));
   };
   P.setSelectedAngle = function (deg) {
     deg = Math.max(0, Math.min(180, Math.abs(+deg || 0)));
     return this._modifySelected(function (l) { if (isMV(l.type)) l.angle = deg; });
   };
   P.flipSelectedMV = function () {
-    return this._modifySelected(function (l) { if (l.type === 'M') l.type = 'V'; else if (l.type === 'V') l.type = 'M'; });
+    return this._modifySelected(function (l) { if (l.type === 'M') l.type = 'V'; else if (l.type === 'V') l.type = 'M'; }, true);
   };
   P.invertAllMV = function () {
     var lines = clone(this.doc.lines), sel = this.getSelection().map(function (i) { return [lines[i].a, lines[i].b]; });
     lines.forEach(function (l) { if (l.type === 'M') l.type = 'V'; else if (l.type === 'V') l.type = 'M'; });
-    return this._commit(lines, sel);
+    return this._commit(lines, sel, true);
   };
 
   /* ------------------------------ settings ------------------------------ */
@@ -1062,6 +1052,8 @@
     } else if (op.kind === 'box') {
       op.s1 = s;
     } else if (op.kind === 'brush') {
+      // 以实际移动距离区分点击和划过，忽略按下后的手抖，保留按下时最近的唯一命中段。
+      if (op.mode === 'type' && op.path.length === 1 && OG.dist(s, op.path[0]) < (this._touch ? 8 : 4)) return;
       var lines = this.doc.lines, thr = this._thr() * 0.8 / this.scale;
       for (var i = 0; i < lines.length; i++) {
         var l = lines[i]; if (l.type === 'B' || op.marked[i]) continue;
@@ -1132,32 +1124,17 @@
       return;
     }
     if (op.kind === 'brush') {
+      if (op.mode === 'type' && OG.dist(s, op.path[op.path.length - 1]) > 0) this._toolMove(s, e);
       this.op = null;
       var marked = op.marked, keys = Object.keys(marked);
       if (!keys.length) return;
-      // 「改类型」是点一下改一条：只在“点”而不是“划过”时，收窄成离点击处最近的那一条，
-      // 否则多层折痕重叠的地方一点会改掉一串折痕（分步折叠里会连带改好几步）。
-      if (op.mode !== 'erase' && op.path && op.path.length <= 2 && keys.length > 1) {
-        var pp = this.toPaper(s), bestK = null, bestD = Infinity;
-        keys.forEach(function (k) {
-          var l = self.doc.lines[+k];
-          var d = OG.pointSegDist(pp, l.a, l.b);
-          if (d < bestD) { bestD = d; bestK = k; }
-        });
-        var one = {}; if (bestK !== null) one[bestK] = true;
-        marked = one; keys = Object.keys(marked);
-        if (!keys.length) return;
-      }
       if (op.mode === 'erase') {
         this._commit(this.doc.lines.filter(function (l, i) { return !marked[i]; }));
         this._status('已擦除 ' + keys.length + ' 条折痕');
       } else {
         var t = this.lineType, ls = clone(this.doc.lines);
-        keys.forEach(function (k) {
-          var l = ls[k]; l.type = t;
-          if (isMV(t)) l.angle = self.defaultAngle; else delete l.angle;
-        });
-        this._commit(ls);
+        keys.forEach(function (k) { setType(ls[k], t, self.defaultAngle); });
+        this._commit(ls, null, isMV(t));
         this._status('已将 ' + keys.length + ' 条折痕改为' + NAMES[t]);
       }
     }

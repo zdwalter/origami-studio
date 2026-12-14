@@ -585,7 +585,7 @@ var fails = 0; function ok(c, m) { console.log((c ? 'ok   ' : 'FAIL ') + m); if 
     };
   });
   ok(baseIns.menuShown && baseIns.names.indexOf('waterbomb') >= 0, '「插入基本型」菜单里有水雷基本型（' + (baseIns.names || []).join(',') + '）');
-  ok(baseIns.steps >= 1 && baseIns.facets === 5, '插入后得到水雷基本型（正反 5 片、4 层、中间一条脊）：' + baseIns.steps + ' 步 / ' + baseIns.facets + ' 片 / 层 ' + (baseIns.layers || []));
+  ok(baseIns.steps === 1 && baseIns.facets === 6 && baseIns.layers.join() === '0,1,1,2,2,3', '插入后得到水雷基本型（6 个扇区、4 层）：' + baseIns.steps + ' 步 / ' + baseIns.facets + ' 片 / 层 ' + (baseIns.layers || []));
   ok(baseIns.paper === '1x1' && Math.abs(baseIns.area - 1) < 1e-6, '基本型用的是正方形纸且面积守恒（' + baseIns.paper + ' / ' + baseIns.area + '）');
   ok(baseIns.spine && baseIns.spine.verticalM, '水雷基本型的中脊是山折（竖中线）');
   ok(baseIns.spine && baseIns.spine.v === 2 && baseIns.spine.m === 1, '两条对角线是谷折、中脊是山折（V' + (baseIns.spine || {}).v + ' / M' + (baseIns.spine || {}).m + '）');
@@ -623,7 +623,7 @@ var fails = 0; function ok(c, m) { console.log((c ? 'ok   ' : 'FAIL ') + m); if 
   ok(creaseKind.v.kind === 'valley', '点谷折折痕 → 按谷折折（' + creaseKind.v.status + '）');
   ok(creaseKind.inv.kind === 'mountain', 'Shift 点谷折折痕 → 反向折成山折');
 
-  // 26. A4 纸也能插入水雷基本型（按纸张比例拉伸，层结构/山谷不变）
+  // 26. A4 只折上方正方形，横向山折穿过两条对角线交点。
   var baseA4 = await page.evaluate(async function () {
     var OS = window.OrigamiStudio, v = OS.stepView;
     window.confirm = function () { return true; };
@@ -643,8 +643,6 @@ var fails = 0; function ok(c, m) { console.log((c ? 'ok   ' : 'FAIL ') + m); if 
     var st = v.state();
     var area = window.StepFold.totalArea(st);
     var paperArea = st.width * st.height;
-    var stripArea = st.facets.filter(function (f) { return f.poly.length >= 4; })
-      .reduce(function (a, f) { return a + Math.abs(window.OG.polyArea(f.poly)); }, 0);
     var bd = window.StepFold.bounds(st);
     // 还原成正方形纸，别影响后面的用例
     sel.value = 'square'; sel.dispatchEvent(new Event('change', { bubbles: true }));
@@ -663,7 +661,6 @@ var fails = 0; function ok(c, m) { console.log((c ? 'ok   ' : 'FAIL ') + m); if 
         return c.type === 'M' && Math.abs(c.a[1] - st.width / 2) < 1e-6 && Math.abs(c.b[1] - st.width / 2) < 1e-6;
       }),
       hasVertical: st.creases.some(function (c) { return Math.abs(c.a[0] - c.b[0]) < 1e-9; }),
-      stripArea: +stripArea.toFixed(4),
       bbox: [+bd.min[1].toFixed(4), +bd.max[1].toFixed(4)]
     };
   });
@@ -671,7 +668,7 @@ var fails = 0; function ok(c, m) { console.log((c ? 'ok   ' : 'FAIL ') + m); if 
   ok(baseA4.facets === 6 && baseA4.areaOk, 'A4 纸上插入水雷基本型：上方正方形收成四层三角 + 下半纸条（' + baseA4.facets + ' 片、面积和纸一致）');
   ok(Math.abs(baseA4.bbox[0] - 0.3536) < 1e-3 && baseA4.bbox[1] === 1,
      'A4 版外形：三角尖在上方正方形中心、纸条到底边（y ' + baseA4.bbox[0] + ' → ' + baseA4.bbox[1] + '）');
-  ok(baseA4.mHorizontal && baseA4.mAtHalf && !baseA4.spineVertical && !baseA4.hasVertical,
+  ok(baseA4.vm === 'MVV' && baseA4.mHorizontal && baseA4.mAtHalf && !baseA4.spineVertical && !baseA4.hasVertical,
      'A4 版折痕和导出的折痕图一致：两条正方形对角线（谷）+ 正方形中间那条横线（山），没有竖向折痕');
 
   ok(!logs.length, 'no console errors ' + logs.join(' | '));
