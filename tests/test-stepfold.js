@@ -92,6 +92,25 @@ SM.list().forEach(function (meta) {
   ok(nTop > 0 && nTop < nAll, 'topSheet：纸飞机前翼只折前面那半（all=' + nAll + ', top=' + nTop + '）');
 })();
 
+// 经典飞镖：必须执行教程自身的选层设置。单独试算 topSheet 无法发现教程选错层。
+(function () {
+  var plane = SM.get('plane'), state = SF.create(plane);
+  var arrow = [0.66, 0.51], wing = [0.8, 0.9], hinge = plane.steps[5].op.a[0];
+  plane.steps.forEach(function (step, i) {
+    var r = SF.applyOp(state, step.op);
+    state = r.state;
+    if (i === 5 || i === 6) ok(r.moved.length === 4, '飞镖第 ' + (i + 1) + ' 步连同翼根夹层一起折');
+    if (i === 5) {
+      var rear = SF.facetAt(state, arrow);
+      ok(rear && SF.affine.det(rear.T) < 0 && SF.hitFacet(state, wing) >= 0, '折完前翼露出后翼，后翼尚未翻折');
+    }
+  });
+  ok(SF.hitFacet(state, arrow) === -1, '后翼折完后，箭头处不再有突出的蓝色纸片');
+  near(SF.bounds(state).max[0], hinge, 1e-9, '飞镖所有纸片都收至翼根折线以内');
+  var pose = SF.buildPoseModel(plane.steps, plane);
+  near(pose.bounds().max[0] + plane.width / 2, hinge, 1e-6, '飞镖 3D 成品与平面右轮廓一致');
+})();
+
 // ---- 3D 展开展示姿态：默认 180° 时投影应与平面成品完全一致
 (function () {
   function sig(pts) { return pts.map(function (p) { return p.join(';'); }).sort().join('|'); }
